@@ -385,6 +385,7 @@ void UILaunchPage::sync_ground0()
         for (const app_action &action : entry->Actions)
             item.actions.push_back({action.Id, action.Name, action.Icon});
         item.desk = entry->Desk;
+        item.desk_tile = entry->DeskTile;
         items.push_back(std::move(item));
     }
     ground0_->set_items(std::move(items), launch_->current_app_index());

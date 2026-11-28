@@ -31,6 +31,9 @@ struct DesktopEntry
     // X-Ground0-Desk: the action ids the app offers as desktop tiles, in
     // order. Only ids that are also in `actions`.
     std::vector<std::string> desk;
+    // X-Ground0-DeskTile=true: the app itself is a desktop tile, before any
+    // action tiles.
+    bool desk_tile = false;
 };
 
 inline constexpr std::size_t DESKTOP_ENTRY_MAX_NAME_BYTES = 128;

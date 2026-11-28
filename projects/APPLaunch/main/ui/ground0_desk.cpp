@@ -55,6 +55,14 @@ std::vector<DeskTile> desk_tiles(const std::vector<DeskSource> &sources, const s
     for (std::size_t i = 0; i < sources.size(); ++i) {
         const DeskSource &source = sources[i];
         if (source.desktop_id.empty()) continue;
+        if (source.desk_tile && keys.insert("app:" + source.desktop_id).second) {
+            DeskTile tile;
+            tile.key = "app:" + source.desktop_id;
+            tile.label = source.name;
+            tile.icon = source.icon;
+            tile.source = i;
+            all.push_back(std::move(tile));
+        }
         for (const std::string &id : source.desk) {
             for (const DeskSourceAction &action : source.actions) {
                 if (action.id != id) continue;

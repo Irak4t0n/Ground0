@@ -149,6 +149,7 @@ std::optional<DesktopEntry> parse_desktop_entry(std::string_view contents)
         else if (key == "Type") valid_type = value == "Application";
         else if (key == "Actions") action_names = std::move(value);
         else if (key == "X-Ground0-Desk") desk_names = std::move(value);
+        else if (key == "X-Ground0-DeskTile") entry.desk_tile = parse_bool(value);
     }
     if (hidden || !valid_type || entry.name.empty() || entry.exec.empty() ||
         entry.name.size() > DESKTOP_ENTRY_MAX_NAME_BYTES ||

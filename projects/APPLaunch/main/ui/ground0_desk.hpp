@@ -26,7 +26,9 @@ struct DeskSourceAction
 struct DeskSource
 {
     std::string desktop_id;   // .desktop file name without the suffix; empty for built-ins
+    std::string name;
     std::string icon;
+    bool desk_tile = false;   // X-Ground0-DeskTile: the app itself is a tile
     std::vector<DeskSourceAction> actions;
     std::vector<std::string> desk;   // action ids the app offers as tiles, in order
 };
@@ -35,7 +37,8 @@ enum class DeskCommand { Programs, Find, Updates, Panel, Skins, Radio, Hdmi, Wif
 
 struct DeskTile
 {
-    // Stable name: "app:<desktop id>:<action id>" or "cmd:<command>". Saved
+    // Stable name: "app:<desktop id>:<action id>", "app:<desktop id>" for the
+    // app itself, or "cmd:<command>". Saved
     // in the settings key `desk`, so it must not depend on the app order.
     std::string key;
     std::string label;
@@ -43,13 +46,14 @@ struct DeskTile
     bool is_command = false;
     DeskCommand command = DeskCommand::Programs;
     std::size_t source = 0;    // app tiles: index into the sources
-    std::string action;        // app tiles: the action id
+    std::string action;        // app tiles: the action id; empty for the app itself
 };
 
 const char *desk_command_key(DeskCommand command);   // "programs", "find", ...
 const char *desk_command_label(DeskCommand command); // "Programs", "Find", ...
 
-// App tiles (sources in order, each app's desk order), then Programs, Find,
+// App tiles (sources in order; per app, the app itself if it asks, then its
+// actions in desk order), then Programs, Find,
 // Updates, Control Panel and Skins. `order` (the settings key `desk`) lists
 // tile keys to show first, in that order; keys of tiles that do not exist
 // are skipped, and tiles it does not name follow in the default order, so a

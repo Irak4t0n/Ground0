@@ -114,6 +114,7 @@ void add_desktop_actions(app &loaded, const DesktopAppCandidate &candidate)
 {
     constexpr std::string_view suffix = ".desktop";
     loaded.DesktopId = candidate.filename.substr(0, candidate.filename.size() - suffix.size());
+    loaded.DeskTile = candidate.entry.desk_tile;
     for (const DesktopAction &action : candidate.entry.actions) {
         int safe_code = -1;
         std::string unsafe_reason;

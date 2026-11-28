@@ -46,6 +46,10 @@ Ground0 changes:
 - `X-Ground0-Desk` (optional) says which actions the app offers for the
   desktop and in what order. Absent means none.
 - Any app can do this; nothing is specific to 1999 Online.
+- `X-Ground0-DeskTile=true` makes the whole app a tile (key `app:<id>`),
+  before its action tiles. 1999 Online uses this: it installs one .desktop per
+  screen (`1999online --screen <slug> --exit-on-back`), so Buddy List, Mailbox,
+  MeshAmp, MonsterMesh and Mesh Space are separate apps on the OS.
 
 Launching an action: `Launch::launch_app()` calls the app's `launch` lambda,
 which captures the main Exec. Two options:

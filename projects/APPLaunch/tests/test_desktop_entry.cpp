@@ -27,6 +27,10 @@ int main()
 
     const auto defaults = parse_desktop_entry("[Desktop Entry]\nName=A\nExec=a\n");
     assert(defaults && !defaults->terminal && defaults->sysplause);
+    assert(!defaults->desk_tile);
+
+    const auto tile = parse_desktop_entry("[Desktop Entry]\nName=Buddy List\nExec=a --screen buddies\nX-Ground0-DeskTile=true\n");
+    assert(tile && tile->desk_tile && tile->desk.empty());
 
     assert(desktop_entry_filename_valid("demo.desktop"));
     assert(!desktop_entry_filename_valid(".desktop"));

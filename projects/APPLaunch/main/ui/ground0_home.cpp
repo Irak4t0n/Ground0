@@ -2031,7 +2031,9 @@ void Ground0Home::rebuild_desk()
         const Ground0Item &item = items_[i];
         if (item.command >= 0) continue;   // commands are not apps
         sources[i].desktop_id = item.desktop_id;
+        sources[i].name = item.name;
         sources[i].icon = item.icon;
+        sources[i].desk_tile = item.desk_tile;
         sources[i].actions = item.actions;
         sources[i].desk = item.desk;
     }

@@ -74,6 +74,24 @@ int main()
     is("saved order", keys(tiles),
        "cmd:skins app:1999online:mailbox app:1999online:buddies cmd:programs cmd:find cmd:updates cmd:panel");
 
+    // An app that is itself a tile comes before its action tiles, with its own name and icon.
+    {
+        DeskSource whole = suite();
+        whole.name = "1999 Online";
+        whole.desk_tile = true;
+        const std::vector<DeskTile> own = desk_tiles({whole}, {});
+        is("app tile first", keys(own), "app:1999online app:1999online:buddies app:1999online:mailbox " + commands);
+        is("app tile label", own[0].label, "1999 Online");
+        is("app tile icon", own[0].icon, "/suite.png");
+        is("app tile has no action", own[0].action, "");
+        DeskSource buddies;
+        buddies.desktop_id = "1999online-buddies";
+        buddies.name = "Buddy List";
+        buddies.desk_tile = true;
+        const std::vector<DeskTile> two = desk_tiles({buddies}, {});
+        is("bar takes a whole-app tile", two[desk_bar_entries(two)[0].tile].key, "app:1999online-buddies");
+    }
+
     // F-key bar: five fit; more pages four at a time with the fifth key as More.
     is("five fit", numbers(bar_slots(5, 0)), "0 1 2 3 4");
     is("five: no more", bar_has_more(5) ? "yes" : "no", "no");

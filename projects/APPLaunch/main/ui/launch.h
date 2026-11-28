@@ -56,6 +56,7 @@ struct app
     std::string DesktopId;                 // .desktop file name without the suffix; empty for built-ins
     std::vector<app_action> Actions;
     std::vector<std::string> Desk;         // action ids offered as desktop tiles
+    bool DeskTile = false;                 // the app itself is a desktop tile
 
     app(std::string name, std::string icon, std::string exec, bool terminal);
     app(std::string name, std::string icon, std::string exec, bool terminal, bool sysplause);

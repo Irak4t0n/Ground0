@@ -39,6 +39,7 @@ struct Ground0Item
     std::string desktop_id;
     std::vector<ground0::DeskSourceAction> actions;
     std::vector<std::string> desk;
+    bool desk_tile = false;   // the app itself is a desktop tile
 };
 
 class Ground0Home
