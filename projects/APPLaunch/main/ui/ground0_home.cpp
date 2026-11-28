@@ -990,7 +990,7 @@ void Ground0Home::build_footer()
     const lv_font_t *hint = load_font(t.font_text, t.small_px >= 14 ? 12 : t.small_px - 1);
     foot_label_ = text(foot, 6, centred(kFootH, hint) + 1, kScreenW - 12, hint, t.foot_text, "");
 
-    // The F-key bar (F1..F5, or Fn+1..5), in the same strip; the hint above
+    // The F-key bar (F4..F8, Sym+4..8 on the Zero), in the same strip; the hint above
     // shows instead of it while searching.
     const int key_w = kScreenW / static_cast<int>(ground0::kBarKeys);
     for (std::size_t k = 0; k < ground0::kBarKeys; ++k) {
@@ -1222,11 +1222,13 @@ void Ground0Home::move(int delta)
     bind();
 }
 
-// F1..F5. The bar acts when the key is let go, like Enter: the desktop
-// emulator's keyboard driver reports only the release of F-keys.
+// F4..F8 (Sym+4..8 on the Zero): the keys right under the five bar slots.
+// The bar acts when the key is let go, like Enter: the desktop emulator's
+// keyboard driver reports only the release of F-keys.
+static constexpr uint32_t kBarFirstKey = KEY_F4;
 static bool is_bar_key(uint32_t code)
 {
-    return code >= KEY_F1 && code < KEY_F1 + ground0::kBarKeys;
+    return code >= kBarFirstKey && code < kBarFirstKey + ground0::kBarKeys;
 }
 
 Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
@@ -1248,7 +1250,7 @@ Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
 
     if (item.key_state == KBD_KEY_RELEASED) {
         if (is_bar_key(code)) {
-            return press_bar_key(code - KEY_F1);
+            return press_bar_key(code - kBarFirstKey);
         }
         if (code != KEY_ENTER || visible_.empty()) return Action::None;
         if (tab_kind() == TabKind::Updates) {
@@ -2160,7 +2162,7 @@ Ground0Home::Action Ground0Home::handle_desk_key(const struct key_item &item)
     const uint32_t code = item.semantic_key ? item.semantic_key : item.key_code;
     if (item.key_state == KBD_KEY_RELEASED) {
         if (is_bar_key(code)) {
-            return press_bar_key(code - KEY_F1);
+            return press_bar_key(code - kBarFirstKey);
         }
         return code == KEY_ENTER ? open_tile(tile_) : Action::None;
     }

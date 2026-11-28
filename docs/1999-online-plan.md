@@ -7,7 +7,8 @@ program that Ground0 only executes, so the two licences never mix in one binary.
 ## Constraints
 
 - Screen 320x170, LVGL 9.5. Keys: F/X/Z/C (and `;` `.` `,` `/`) move;
-  Fn+1..0 send F1..F10. Space is search, Tab changes the list tab.
+  Sym+1..0 send F1..F10 (the TCA8418 keymap's Sym layer, `linux,keymap2`;
+  Fn+1..0 is the punctuation layer). Space is search, Tab changes the list tab.
 - Radio: both programs talk to MeshZero at 127.0.0.1:4403. Ground0's radio
   handoff (`X-Ground0-Radio=mesh|free|none`) already decides who owns it.
 - Ground0 rules (AGENTS.md): no edits to generated/page_app.h, no submodule
@@ -86,7 +87,7 @@ returns to the desktop. Find opens search from either mode and Esc returns to
 where it came from.
 
 Keys on the desktop: arrows move with wrap (±1, ±5), Enter launches,
-F1..F5 press bar slots, Tab pages the bar, Space is Find, Q/M/T as now. Digits
+F4..F8 (Sym+4..8, the keys under the bar) press bar slots, Tab pages the bar, Space is Find, Q/M/T as now. Digits
 1..5 are not used as F-keys, because they would clash with typing to search.
 
 Bar pages:

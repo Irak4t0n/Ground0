@@ -74,7 +74,7 @@ int main()
     is("saved order", keys(tiles),
        "cmd:skins app:1999online:mailbox app:1999online:buddies cmd:programs cmd:find cmd:updates cmd:panel");
 
-    // F-key bar: five fit; more pages four at a time with F5 as More.
+    // F-key bar: five fit; more pages four at a time with the fifth key as More.
     is("five fit", numbers(bar_slots(5, 0)), "0 1 2 3 4");
     is("five: no more", bar_has_more(5) ? "yes" : "no", "no");
     is("one page", std::to_string(bar_pages(5)), "1");

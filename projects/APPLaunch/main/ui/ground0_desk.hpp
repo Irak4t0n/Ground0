@@ -75,13 +75,13 @@ std::vector<DeskBarEntry> desk_bar_entries(const std::vector<DeskTile> &tiles);
 std::string bar_word(const std::string &label);
 
 // The bar has five F-keys. Up to five entries fit on one page; with more,
-// each page holds four and F5 is "More", which shows the next page.
+// each page holds four and the fifth key is "More", which shows the next page.
 constexpr std::size_t kBarKeys = 5;
 std::size_t bar_pages(std::size_t entries);
-// Entry indexes on F1.. for `page` (taken modulo the page count). Shorter
+// Entry indexes on the bar keys (F4..) for `page` (taken modulo the page count). Shorter
 // than the key count on the last page.
 std::vector<std::size_t> bar_slots(std::size_t entries, std::size_t page);
-// True when F5 is "More" on every page.
+// True when the fifth key is "More" on every page.
 bool bar_has_more(std::size_t entries);
 // The page that shows entry `entry`.
 std::size_t bar_page_of(std::size_t entries, std::size_t entry);
