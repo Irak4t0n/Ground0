@@ -246,6 +246,10 @@ else()
         -Wno-c++11-narrowing)
 endif()
 if(APPLE)
+    # The native Mac emulator has no cp0 runtime of its own: link the SDL one,
+    # as the web and Windows builds do.
+    target_sources(APPLaunch PRIVATE ${CP0_LVGL_SDL_SRCS})
+    target_include_directories(APPLaunch PRIVATE ${SDL2_INCLUDE_DIRS})
     target_link_options(APPLaunch PRIVATE -undefined dynamic_lookup)
 else()
     target_link_options(APPLaunch PRIVATE -Wl,--unresolved-symbols=ignore-all)

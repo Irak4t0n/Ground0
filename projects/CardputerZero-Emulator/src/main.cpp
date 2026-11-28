@@ -193,6 +193,7 @@ static void inject_sdl_key(SDL_Keycode key, bool down)
     }
 }
 
+
 // ── Draw highlight rect on a key ────────────────────────────────
 static void draw_key_highlight(int r, int c, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca)
 {
@@ -447,6 +448,22 @@ int main(int argc, char *argv[])
     if (!app) { fprintf(stderr, "[EMU] dlopen: %s\n", emu_dlerror()); return 1; }
     printf("[EMU] Loaded: %s\n", app_path);
 
+#ifdef __APPLE__
+    // macOS links the cp0 runtime into the app library (see CMakeLists.txt),
+    // so its services are started from there, in the same order as on Linux.
+    {
+        static const char *const kInits[] = {
+            "init_lvgl_env", "init_lvgl_event", "init_filesystem", "init_config", "init_pty",
+            "init_audio", "init_process", "init_sudo_signals", "init_osinfo", "init_screenshot",
+            "init_wifi", "init_settings", "init_bq27220", "init_battery", "init_camera",
+            "init_lvgl_saved_settings", "init_input"};
+        for (const char *name : kInits) {
+            auto init = (void (*)(void))emu_dlsym(app, name);
+            if (init) init();
+            else fprintf(stderr, "[EMU] cp0 runtime: %s missing\n", name);
+        }
+    }
+#endif
     auto kbd_create = (sdl_kbd_create_fn)emu_dlsym(app, "lv_sdl_keyboard_create");
     g_kbd_handler = (sdl_kbd_handler_fn)emu_dlsym(app, "lv_sdl_keyboard_handler");
     if (!g_kbd_handler)
