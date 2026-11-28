@@ -1,3 +1,4 @@
+#include <string>
 /*
  * SPDX-FileCopyrightText: 2026 M5Stack Technology CO LTD
  *
@@ -193,6 +194,43 @@ static void inject_sdl_key(SDL_Keycode key, bool down)
     }
 }
 
+
+// Dev aid: EMU_CTL names a file the loop reads each frame. Lines:
+// "key <SDL key name>" taps a key, "wait <frames>", "snap <file.bmp>" saves the LCD.
+static void emu_ctl_poll()
+{
+    static const char *path = getenv("EMU_CTL");
+    static unsigned wait = 0;
+    if (!path) return;
+    if (wait) { --wait; return; }
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    std::string rest;
+    bool did = false;
+    while (fgets(line, sizeof line, f)) {
+        if (did) { rest += line; continue; }
+        char cmd[16] = {}, arg[480] = {};
+        if (sscanf(line, "%15s %479[^\n]", cmd, arg) < 1) continue;
+        did = true;
+        if (!strcmp(cmd, "key")) {
+            SDL_Keycode k = SDL_GetKeyFromName(arg);
+            inject_sdl_key(k, true);
+            inject_sdl_key(k, false);
+            wait = 10;
+        } else if (!strcmp(cmd, "wait")) {
+            wait = (unsigned)atoi(arg);
+        } else if (!strcmp(cmd, "snap")) {
+            SDL_Surface *sf = SDL_CreateRGBSurfaceWithFormatFrom(g_lcd_buf, LCD_W, LCD_H, 32, LCD_W * 4,
+                                                                 SDL_PIXELFORMAT_ARGB8888);
+            if (sf) { SDL_SaveBMP(sf, arg); SDL_FreeSurface(sf); }
+            printf("[EMU] snap %s\n", arg);
+        }
+    }
+    fclose(f);
+    f = fopen(path, "w");
+    if (f) { fputs(rest.c_str(), f); fclose(f); }
+}
 
 // ── Draw highlight rect on a key ────────────────────────────────
 static void draw_key_highlight(int r, int c, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca)
@@ -563,6 +601,7 @@ int main(int argc, char *argv[])
         lv_timer_handler();
         render();
         ++frame_count;
+        emu_ctl_poll();
         if (!test_navigate_done && test_navigate_frame && frame_count >= test_navigate_frame) {
             printf("[EMU] TEST navigate at frame %u\n", frame_count);
             inject_sdl_key(SDLK_RIGHT, true);
