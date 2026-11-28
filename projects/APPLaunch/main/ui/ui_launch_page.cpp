@@ -322,7 +322,10 @@ void UILaunchPage::reload_home_icons(const std::vector<std::string> &icon_paths)
     if (ground0_) ground0_->release_icons();
     HomeIconBufferPool replacement;
     // Ground0 shows a few small icons at a time: decode them when they are shown.
-    replacement.rebuild_on_demand(icon_paths);
+    std::vector<std::string> paths = icon_paths;
+    const std::vector<std::string> desk = Ground0Home::command_icons();
+    paths.insert(paths.end(), desk.begin(), desk.end());
+    replacement.rebuild_on_demand(paths);
     home_icon_pool_.swap(replacement);
 
     // Keep the old pool alive until every image widget no longer references it.

@@ -90,6 +90,7 @@ Theme skin(const char *id, const char *name, uint32_t desk, uint32_t face, Fill 
     t.text_px = 11;
     t.small_px = 10;
     t.logo_px = 12;
+    t.retro = true;
     return t;
 }
 
@@ -393,6 +394,27 @@ int theme_from_id(const char *id)
     for (std::size_t i = 0; i < all.size(); ++i)
         if (std::strcmp(all[i].id, id) == 0) return static_cast<int>(i);
     return -1;
+}
+
+int step_theme(int from, int step, bool retro_only)
+{
+    const int count = theme_count();
+    const int dir = step < 0 ? -1 : 1;
+    int left = step < 0 ? -step : step;
+    int at = wrap(from);
+    if (retro_only) {
+        bool any = false;
+        for (const Theme &t : themes()) any = any || t.retro;
+        if (!any) retro_only = false;
+    }
+    while (left > 0) {
+        for (int tries = 0; tries < count; ++tries) {
+            at = wrap(at + dir);
+            if (!retro_only || themes()[static_cast<std::size_t>(at)].retro) break;
+        }
+        --left;
+    }
+    return at;
 }
 
 } // namespace ground0

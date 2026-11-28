@@ -78,6 +78,7 @@ struct Theme
     uint8_t logo_px = 14;
 
     Art art = Art::None;
+    bool retro = false;       // one of the 1999 Online desktop skins
 };
 
 int theme_count();
@@ -86,5 +87,8 @@ const Theme &theme();          // current
 int theme_index();
 void set_theme(int index);     // wraps around; does not persist
 int theme_from_id(const char *id);   // -1 if unknown
+// The theme `step` places from `from` (wrapping). With retro_only, only the
+// 1999 Online skins count; with none, every theme does.
+int step_theme(int from, int step, bool retro_only);
 
 } // namespace ground0

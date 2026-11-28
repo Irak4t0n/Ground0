@@ -381,6 +381,10 @@ void UILaunchPage::sync_ground0()
         item.icon = entry->Icon;
         item.detail = std::move(detail);
         item.exec = entry->Exec;
+        item.desktop_id = entry->DesktopId;
+        for (const app_action &action : entry->Actions)
+            item.actions.push_back({action.Id, action.Name, action.Icon});
+        item.desk = entry->Desk;
         items.push_back(std::move(item));
     }
     ground0_->set_items(std::move(items), launch_->current_app_index());

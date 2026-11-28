@@ -90,7 +90,16 @@ void UILaunchPage::handle_home_key(lv_event_t *event)
             // (or running), and give it back when the app exits.
             ground0::Radio &radio = ground0::Radio::instance();
             const app *entry = launch_->app_at(ground0_->selected());
-            const auto need = entry ? radio.need_for(entry->Name, entry->Exec) : ground0::Radio::Need::None;
+            // A Desktop Action may run another program. The app's own entry
+            // (found by its main Exec) speaks first; if it asks for nothing,
+            // Ground0's lists are also checked against the action's Exec.
+            std::string action_exec;
+            if (entry && !ground0_->launch_action().empty())
+                for (const auto &a : entry->Actions)
+                    if (a.Id == ground0_->launch_action()) action_exec = a.Exec;
+            auto need = entry ? radio.need_for(entry->Name, entry->Exec) : ground0::Radio::Need::None;
+            if (need == ground0::Radio::Need::None && !action_exec.empty() && action_exec != entry->Exec)
+                need = radio.need_for(entry->Name, action_exec);
             if (need != ground0::Radio::Need::None && radio.poll() != ground0::RadioState::Absent) {
                 const bool want_mesh = need == ground0::Radio::Need::Mesh;
                 if ((radio.state() == ground0::RadioState::Mesh) != want_mesh) {
@@ -105,7 +114,9 @@ void UILaunchPage::handle_home_key(lv_event_t *event)
             // Apps that take the USB Wi-Fi adapter for themselves refuse one that
             // is carrying a connection: leave it idle first (Wi-Fi goes back to
             // the built-in radio) and take it back when the launcher is home.
-            if (entry && ground0::dongle_app(entry->Name, entry->Exec)) {
+            const bool takes_dongle = entry && (ground0::dongle_app(entry->Name, entry->Exec) ||
+                                                (!action_exec.empty() && ground0::dongle_app(entry->Name, action_exec)));
+            if (takes_dongle) {
                 const ground0::DongleState dongle = ground0::dongle_state();
                 if (dongle.available) {
                     ground0::set_dongle_owed(true);
@@ -121,7 +132,10 @@ void UILaunchPage::handle_home_key(lv_event_t *event)
                 }
             }
 
-            launch_selected_app();
+            // A desktop tile can start one of the app's Desktop Actions.
+            const std::string action = ground0_->launch_action();
+            if (!action.empty()) launch_->launch_app_action(action);
+            else launch_selected_app();
             // Whenever the launcher is back on its home screen (the app exited,
             // failed to start, or its page was closed) show_home_screen() has
             // already given the radio back; see settle_radio_debt().

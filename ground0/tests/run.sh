@@ -9,7 +9,9 @@ OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 ${CXX:-g++} -std=c++17 -Wall -Wextra -I"$UI" "$HERE/test_settings.cpp" "$UI/ground0_settings.cpp" -o "$OUT/test_settings"
 ${CXX:-g++} -std=c++17 -Wall -Wextra -I"$UI" "$HERE/test_apps.cpp" "$UI/ground0_apps.cpp" -o "$OUT/test_apps"
+${CXX:-g++} -std=c++17 -Wall -Wextra -I"$UI" "$HERE/test_desk.cpp" "$UI/ground0_desk.cpp" "$UI/ground0_theme.cpp" -o "$OUT/test_desk"
 "$OUT/test_apps"
+"$OUT/test_desk"
 "$OUT/test_settings"
 sh "$HERE/test-wifi-helper.sh"
 python3 "$HERE/test_helper.py"

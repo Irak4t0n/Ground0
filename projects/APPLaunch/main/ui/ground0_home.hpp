@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include "ground0_desk.hpp"
 #include "ground0_system.hpp"
 
 #include <string>
@@ -34,6 +35,10 @@ struct Ground0Item
     std::string have;     // installed version
     std::string next;     // newer version available, or empty
     int command = -1;     // >= 0: a Ground0 command shown in search, not an app
+    // Desktop Actions, for the desktop tiles (see ground0_desk.hpp):
+    std::string desktop_id;
+    std::vector<ground0::DeskSourceAction> actions;
+    std::vector<std::string> desk;
 };
 
 class Ground0Home
@@ -46,6 +51,8 @@ public:
     enum class Action { None, Handled, Launch };
     enum class View { List, Grid };
     enum class TabKind { Favs, All, Recent, Updates, Category };
+    // Desk: the desktop of tiles, the home screen. Programs: the app lists.
+    enum class Mode { Desk, Programs };
 
     Ground0Home(lv_obj_t *parent, IconLookup lookup);
     ~Ground0Home();
@@ -56,8 +63,16 @@ public:
     bool valid() const { return root_ != nullptr; }
     void set_items(std::vector<Ground0Item> items, std::size_t selected);
     void release_icons();
-    // Index into the list passed to set_items().
+    // Images of the desktop's own tiles (Programs, Find, ...). The icon pool
+    // decodes only paths it was told about, so the launcher adds these.
+    static std::string command_icon(ground0::DeskCommand command);
+    static std::vector<std::string> command_icons();
+    // Index into the list passed to set_items(). After handle_key() returned
+    // Launch, the app to start.
     std::size_t selected() const;
+    // After handle_key() returned Launch: the Desktop Action to start instead
+    // of the app's own Exec, or empty.
+    const std::string &launch_action() const { return launch_action_; }
     bool searching() const { return searching_; }
     Action handle_key(const struct key_item &item);
     // The launcher is back on its home screen (an app closed): bring the clock,
@@ -90,6 +105,19 @@ private:
     void build_list();
     void build_grid();
     void build_footer();
+    void bind_bar();
+    Action press_bar_key(std::size_t key);   // Launch when a bar key opens an app tile
+    std::size_t bar_entries() const;
+    // Desktop mode.
+    bool desk_now() const;
+    void set_mode(Mode mode);
+    void rebuild_desk();
+    void bind_desk();
+    void move_tile(int delta);
+    Action open_tile(std::size_t index);
+    void run_desk_command(ground0::DeskCommand command);
+    void open_search();
+    Action handle_desk_key(const struct key_item &item);
     void bind();
     void bind_list();
     void bind_grid();
@@ -109,7 +137,7 @@ private:
     void start_update(const std::vector<std::string> &uuids);
     void finish_update(const std::string &message);
     void toggle_favorite();
-    void note_launch();
+    void note_launch(std::size_t item);
     bool is_favorite(const std::string &name) const;
     Action handle_search_key(const struct key_item &item);
     void set_icon(lv_obj_t *image, const std::string &path, uint32_t size);
@@ -126,6 +154,7 @@ private:
 
     // Quick panel: radio, HDMI desk, lean boot, Wi-Fi.
     void run_command(int command);
+    void step_theme(int step);
     bool grid_now() const;
     void set_searching(bool on);
     void open_quick();
@@ -176,6 +205,16 @@ private:
     lv_obj_t *detail_name_ = nullptr;
     lv_obj_t *detail_sub_ = nullptr;
     std::array<Row, kGridCells> rows_ = {};
+    std::array<lv_obj_t *, ground0::kBarKeys> bar_key_ = {};
+    std::array<lv_obj_t *, ground0::kBarKeys> bar_label_ = {};
+    std::size_t bar_page_ = 0;
+    Mode mode_ = Mode::Desk;
+    std::vector<ground0::DeskTile> tiles_;
+    std::vector<std::string> desk_order_;   // settings key `desk`: tile keys to show first
+    std::size_t tile_ = 0;                  // selected tile
+    std::size_t launch_item_ = static_cast<std::size_t>(-1);   // set when handle_key() returns Launch
+    std::string launch_action_;
+    bool brand_1999_ = false;               // settings `brand=1999`: the 1999 Online wordmark
     int row_count_ = 0;
     lv_timer_t *status_timer_ = nullptr;
 

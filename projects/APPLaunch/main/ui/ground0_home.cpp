@@ -12,6 +12,7 @@
 #include "ground0_theme.hpp"
 #include "home_icon_fallback.h"
 #include "input_keys.h"
+#include "launcher_platform.hpp"
 #include "launcher_toast.h"
 #include "ui.h"
 
@@ -455,6 +456,8 @@ void Ground0Home::on_root_deleted(lv_event_t *event) noexcept
     self->root_ = nullptr;
     self->clock_ = self->battery_ = self->strip_left_ = self->strip_right_ = nullptr;
     self->foot_label_ = nullptr;
+    self->bar_key_ = {};
+    self->bar_label_ = {};
     self->chip_label_ = nullptr;
     self->quick_panel_ = nullptr;
     self->radio_chip_ = self->radio_label_ = nullptr;
@@ -475,12 +478,17 @@ void Ground0Home::on_status_timer(lv_timer_t *timer) noexcept
 void Ground0Home::load_settings()
 {
     namespace settings = ground0::settings;
-    const int index = ground0::theme_from_id(settings::get("theme", "chromeshore").c_str());
+    brand_1999_ = settings::get("brand", "") == "1999";
+    // The 1999 Online desktop starts in its Windows 95 skin; a saved theme wins.
+    const char *fallback = brand_1999_ ? "w95" : "chromeshore";
+    int index = ground0::theme_from_id(settings::get("theme", fallback).c_str());
+    if (index < 0) index = ground0::theme_from_id(fallback);
     ground0::set_theme(index < 0 ? 0 : index);
     view_ = settings::get("view", "list") == "grid" ? View::Grid : View::List;
     saved_tab_ = settings::get("tab", "All apps");
     favorites_ = settings::list("fav");
     recents_ = settings::list("recent");
+    desk_order_ = settings::list("desk");
 }
 
 // Settings are written a moment after the last change, not on the key press
@@ -521,7 +529,7 @@ void Ground0Home::on_save_timer(lv_timer_t *timer) noexcept
 
 std::size_t Ground0Home::page_size() const
 {
-    return grid_now() ? kGridCells : kListRows;
+    return grid_now() || desk_now() ? kGridCells : kListRows;
 }
 
 void Ground0Home::release_icons()
@@ -580,11 +588,17 @@ void Ground0Home::set_items(std::vector<Ground0Item> items, std::size_t selected
                                        [](const Ground0Item &item) { return item.command < 0; });
     rebuild_tabs(tab_restored_ ? tab_label() : saved_tab_);
     if (have_apps) tab_restored_ = true;
+    rebuild_desk();
+    // Tabs (and desk tiles) may have come or gone: keep the bar on the page
+    // that shows the open tab.
+    if (mode_ == Mode::Programs) bar_page_ = ground0::bar_page_of(bar_entries(), tab_index_);
+    else if (bar_page_ >= ground0::bar_pages(bar_entries())) bar_page_ = 0;
     refilter(selected);
 }
 
 std::size_t Ground0Home::selected() const
 {
+    if (launch_item_ < items_.size()) return launch_item_;
     return selected_ < visible_.size() ? visible_[selected_] : 0;
 }
 
@@ -638,6 +652,8 @@ void Ground0Home::rebuild()
     lv_obj_clean(root_);
     clock_ = battery_ = strip_left_ = strip_right_ = nullptr;
     foot_label_ = nullptr;
+    bar_key_ = {};
+    bar_label_ = {};
     chip_label_ = nullptr;
     quick_panel_ = nullptr;
     radio_chip_ = radio_label_ = nullptr;
@@ -648,7 +664,7 @@ void Ground0Home::rebuild()
     lv_obj_set_style_bg_color(root_, hex(ground0::theme().desk), LV_PART_MAIN);
     build_bar();
     build_strip();
-    if (grid_now())
+    if (grid_now() || desk_now())    // the desktop uses the grid's cells
         build_grid();
     else
         build_list();
@@ -665,13 +681,17 @@ void Ground0Home::build_bar()
     const int title_y = centred(kBarH, logo);
 
     // Measure the wordmark first: a title tab is only as wide as its text.
-    lv_obj_t *word = text(root_, 0, title_y, 0, logo, t.bar_text, "GROUND");
+    // "GROUND0", or "1999 0nline" in the 1999 Online image; the zero takes the accent.
+    lv_obj_t *word = text(root_, 0, title_y, 0, logo, t.bar_text, brand_1999_ ? "1999 " : "GROUND");
     lv_obj_t *zero = text(root_, 0, title_y, 0, logo, t.bar_text, "0");
+    lv_obj_t *tail = brand_1999_ ? text(root_, 0, title_y, 0, logo, t.bar_text, "nline") : nullptr;
     if (!word || !zero) return;
     lv_obj_update_layout(word);
     lv_obj_update_layout(zero);
+    if (tail) lv_obj_update_layout(tail);
     const int word_w = lv_obj_get_width(word);
-    const int title_w = word_w + lv_obj_get_width(zero);
+    const int zero_w = lv_obj_get_width(zero);
+    const int title_w = word_w + zero_w + (tail ? lv_obj_get_width(tail) : 0);
 
     const int bar_w = t.title_tab ? title_w + 20 : kScreenW;
     // Taller than the bar by the corner radius, so only the top corners are
@@ -707,6 +727,10 @@ void Ground0Home::build_bar()
     lv_obj_set_pos(zero, title_x + word_w, title_y);
     lv_obj_move_foreground(word);
     lv_obj_move_foreground(zero);
+    if (tail) {
+        lv_obj_set_pos(tail, title_x + word_w + zero_w, title_y);
+        lv_obj_move_foreground(tail);
+    }
 
     const lv_font_t *status = chip_font();
     // Clock, battery and radio chip sit at the right end of the bar. On a bar that
@@ -965,6 +989,24 @@ void Ground0Home::build_footer()
     box(foot, 0, 0, kScreenW, 1, t.bevel ? t.hi : t.line);
     const lv_font_t *hint = load_font(t.font_text, t.small_px >= 14 ? 12 : t.small_px - 1);
     foot_label_ = text(foot, 6, centred(kFootH, hint) + 1, kScreenW - 12, hint, t.foot_text, "");
+
+    // The F-key bar (F1..F5, or Fn+1..5), in the same strip; the hint above
+    // shows instead of it while searching.
+    const int key_w = kScreenW / static_cast<int>(ground0::kBarKeys);
+    for (std::size_t k = 0; k < ground0::kBarKeys; ++k) {
+        const int x = static_cast<int>(k) * key_w;
+        if (k > 0) box(foot, x, 2, 1, kFootH - 3, t.bevel ? t.lo : t.line);
+        lv_obj_t *key = box(foot, x + 1, 1, key_w - 2, kFootH - 1, t.sel);
+        if (!key) continue;
+        selection_fill(key);
+        lv_obj_set_style_radius(key, t.radius, LV_PART_MAIN);
+        lv_obj_set_style_border_color(key, hex(t.accent), LV_PART_MAIN);
+        lv_obj_set_style_border_width(key, 0, LV_PART_MAIN);
+        set_highlight(key, false);
+        bar_key_[k] = key;
+        bar_label_[k] = text(key, 0, centred(kFootH - 1, hint), key_w - 2, hint, t.foot_text, "",
+                             LV_TEXT_ALIGN_CENTER);
+    }
 }
 
 void Ground0Home::set_icon(lv_obj_t *image, const std::string &path, uint32_t size)
@@ -985,6 +1027,11 @@ void Ground0Home::set_icon(lv_obj_t *image, const std::string &path, uint32_t si
 void Ground0Home::bind()
 {
     if (!root_) return;
+    if (desk_now()) {
+        bind_desk();
+        bind_bar();
+        return;
+    }
     const std::size_t page = page_size();
     const std::size_t count = visible_.size();
     if (count == 0) {
@@ -1049,6 +1096,7 @@ void Ground0Home::bind()
                 : "Tab lists  V fav  Space find  G grid  T theme  Q quick";
         set_label(foot_label_, hint);
     }
+    bind_bar();
 }
 
 void Ground0Home::bind_list()
@@ -1174,9 +1222,18 @@ void Ground0Home::move(int delta)
     bind();
 }
 
+// F1..F5. The bar acts when the key is let go, like Enter: the desktop
+// emulator's keyboard driver reports only the release of F-keys.
+static bool is_bar_key(uint32_t code)
+{
+    return code >= KEY_F1 && code < KEY_F1 + ground0::kBarKeys;
+}
+
 Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
 {
     if (!root_) return Action::None;
+    launch_item_ = static_cast<std::size_t>(-1);
+    launch_action_.clear();
     if (updating_) {
         // An update is running: keys wait. Esc stops waiting; the update itself carries on.
         if (item.key_code == KEY_ESC && item.key_state == KBD_KEY_PRESSED)
@@ -1185,16 +1242,21 @@ Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
     }
     if (quick_open_) return handle_quick_key(item);
     if (searching_) return handle_search_key(item);
+    if (mode_ == Mode::Desk) return handle_desk_key(item);
 
     const uint32_t code = item.semantic_key ? item.semantic_key : item.key_code;
 
     if (item.key_state == KBD_KEY_RELEASED) {
+        if (is_bar_key(code)) {
+            return press_bar_key(code - KEY_F1);
+        }
         if (code != KEY_ENTER || visible_.empty()) return Action::None;
         if (tab_kind() == TabKind::Updates) {
             start_update({items_[visible_[selected_]].uuid});   // in Updates, Enter updates this one
             return Action::Handled;
         }
-        note_launch();
+        launch_item_ = visible_[selected_];
+        note_launch(launch_item_);
         return Action::Launch;
     }
 
@@ -1217,11 +1279,13 @@ Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
     }
 
     if (item.key_state != KBD_KEY_PRESSED) return Action::None;
+    if (is_bar_key(code)) return Action::Handled;   // acts on release
+    if (code == KEY_ESC || code == KEY_BACKSPACE) {   // back to the desktop
+        set_mode(Mode::Desk);
+        return Action::Handled;
+    }
     if (code == KEY_SPACE) {
-        const std::size_t keep = selected();
-        set_searching(true);
-        query_.clear();
-        refilter(keep);
+        open_search();
         return Action::Handled;
     }
     if (code == KEY_TAB) {
@@ -1264,10 +1328,7 @@ Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
     }
     if (code == KEY_T) {
         const int step = (item.mods & KBD_MOD_SHIFT) ? -1 : 1;
-        ground0::set_theme(ground0::theme_index() + step);
-        release_icons();
-        save_settings();
-        rebuild();
+        step_theme(step);
         return Action::Handled;
     }
     return Action::None;
@@ -1283,11 +1344,14 @@ Ground0Home::Action Ground0Home::handle_search_key(const struct key_item &item)
         // Leave search with the chosen app selected, then let the owner launch it.
         const std::size_t chosen = selected();
         const int command = items_[chosen].command;
-        if (command < 0) note_launch();
+        if (command < 0) note_launch(chosen);
         set_searching(false);
         query_.clear();
         refilter(command < 0 ? chosen : 0);
-        if (command < 0) return Action::Launch;
+        if (command < 0) {
+            launch_item_ = chosen;
+            return Action::Launch;
+        }
         run_command(command);
         return Action::Handled;
     }
@@ -1341,6 +1405,7 @@ void Ground0Home::switch_tab(int step)
     const std::size_t keep = selected();
     const int count = static_cast<int>(tabs_.size());
     tab_index_ = static_cast<std::size_t>(((static_cast<int>(tab_index_) + step) % count + count) % count);
+    bar_page_ = ground0::bar_page_of(bar_entries(), tab_index_);   // the bar follows the list
     save_settings();
     refilter(keep);
 }
@@ -1369,10 +1434,10 @@ void Ground0Home::toggle_favorite()
     }
 }
 
-void Ground0Home::note_launch()
+void Ground0Home::note_launch(std::size_t item)
 {
-    if (selected_ >= visible_.size()) return;
-    const std::string name = items_[visible_[selected_]].name;
+    if (item >= items_.size()) return;
+    const std::string name = items_[item].name;
     recents_.erase(std::remove(recents_.begin(), recents_.end(), name), recents_.end());
     recents_.insert(recents_.begin(), name);
     if (recents_.size() > 12) recents_.resize(12);
@@ -1770,6 +1835,16 @@ void Ground0Home::on_quick_timer(lv_timer_t *timer) noexcept
     }
 }
 
+// T, Shift+T and the Skins tile. On the 1999 Online desktop only its retro
+// skins are in the cycle; Find still lists every theme.
+void Ground0Home::step_theme(int step)
+{
+    ground0::set_theme(ground0::step_theme(ground0::theme_index(), step, brand_1999_));
+    release_icons();
+    save_settings();
+    rebuild();
+}
+
 void Ground0Home::run_command(int command)
 {
     auto quick_row = [this](int row) {
@@ -1813,18 +1888,331 @@ void Ground0Home::run_command(int command)
     }
 }
 
+// ---- Desktop home and F-key bar ----------------------------------------
+
+namespace {
+
+const char *bar_label(ground0::DeskCommand command)
+{
+    switch (command) {   // short enough for a 64 px key
+    case ground0::DeskCommand::Programs: return "Progs";
+    case ground0::DeskCommand::Panel: return "Panel";
+    case ground0::DeskCommand::Updates: return "Update";
+    case ground0::DeskCommand::Wifi: return "WiFi";
+    default: return ground0::desk_command_label(command);
+    }
+}
+
+} // namespace
+
+bool Ground0Home::desk_now() const
+{
+    return mode_ == Mode::Desk && !searching_;
+}
+
+void Ground0Home::set_mode(Mode mode)
+{
+    if (mode_ == mode) return;
+    mode_ = mode;
+    bar_page_ = mode == Mode::Programs ? ground0::bar_page_of(bar_entries(), tab_index_) : 0;
+    release_icons();
+    first_ = 0;
+    rebuild();
+}
+
+void Ground0Home::open_search()
+{
+    const std::size_t keep = selected_ < visible_.size() ? visible_[selected_] : 0;
+    set_searching(true);
+    query_.clear();
+    refilter(keep);
+}
+
+std::size_t Ground0Home::bar_entries() const
+{
+    // Programs: one key per list tab, then Desk.
+    return mode_ == Mode::Desk ? ground0::desk_bar_entries(tiles_).size() : tabs_.size() + 1;
+}
+
+void Ground0Home::bind_bar()
+{
+    const ground0::Theme &t = ground0::theme();
+    set_shown(foot_label_, searching_);
+    const std::size_t entries = bar_entries();
+    const std::vector<std::size_t> slots = ground0::bar_slots(entries, bar_page_);
+    const bool more = ground0::bar_has_more(entries);
+    const std::vector<ground0::DeskBarEntry> desk = ground0::desk_bar_entries(tiles_);
+    for (std::size_t k = 0; k < ground0::kBarKeys; ++k) {
+        lv_obj_t *key = bar_key_[k];
+        if (!key) continue;
+        set_shown(key, !searching_);
+        std::string label;
+        bool on = false;
+        if (more && k == ground0::kBarKeys - 1) {
+            label = "More";
+        } else if (k < slots.size()) {
+            const std::size_t entry = slots[k];
+            if (mode_ == Mode::Desk) {
+                label = desk[entry].is_tile ? ground0::bar_word(tiles_[desk[entry].tile].label)
+                                            : bar_label(desk[entry].command);
+            } else if (entry < tabs_.size()) {
+                label = tabs_[entry].label;
+                on = entry == tab_index_;
+            } else {
+                label = "Desk";
+            }
+        }
+        set_highlight(key, on);
+        set_label(bar_label_[k], label.c_str());
+        set_text_color(bar_label_[k], on ? t.sel_text : t.foot_text);
+    }
+}
+
+Ground0Home::Action Ground0Home::press_bar_key(std::size_t key)
+{
+    const std::size_t entries = bar_entries();
+    if (ground0::bar_has_more(entries) && key == ground0::kBarKeys - 1) {
+        bar_page_ = (bar_page_ + 1) % ground0::bar_pages(entries);
+        bind_bar();
+        return Action::Handled;
+    }
+    const std::vector<std::size_t> slots = ground0::bar_slots(entries, bar_page_);
+    if (key >= slots.size()) return Action::Handled;
+    const std::size_t entry = slots[key];
+    if (mode_ == Mode::Desk) {
+        const ground0::DeskBarEntry slot = ground0::desk_bar_entries(tiles_)[entry];
+        if (!slot.is_tile) {
+            run_desk_command(slot.command);
+            return Action::Handled;
+        }
+        return open_tile(slot.tile);
+    }
+    if (entry >= tabs_.size()) {
+        set_mode(Mode::Desk);
+        return Action::Handled;
+    }
+    if (entry == tab_index_) return Action::Handled;
+    const std::size_t keep = selected_ < visible_.size() ? visible_[selected_] : 0;
+    tab_index_ = entry;
+    tab_restored_ = true;
+    save_settings();
+    refilter(keep);
+    return Action::Handled;
+}
+
+std::string Ground0Home::command_icon(ground0::DeskCommand command)
+{
+    // Built-in images until the suite ships its own set.
+    switch (command) {
+    case ground0::DeskCommand::Programs: return launcher_platform::path("file_100.png");
+    case ground0::DeskCommand::Find: return launcher_platform::path("ip_panel_100.png");
+    case ground0::DeskCommand::Updates: return launcher_platform::path("store_100.png");
+    case ground0::DeskCommand::Panel: return launcher_platform::path("setting_100.png");
+    case ground0::DeskCommand::Skins: return launcher_platform::path("camera_100.png");
+    default: return {};
+    }
+}
+
+std::vector<std::string> Ground0Home::command_icons()
+{
+    std::vector<std::string> paths;
+    for (const ground0::DeskTile &tile : ground0::desk_tiles({}, {}))
+        if (tile.is_command) paths.push_back(command_icon(tile.command));
+    return paths;
+}
+
+void Ground0Home::rebuild_desk()
+{
+    const std::string keep = tile_ < tiles_.size() ? tiles_[tile_].key : std::string();
+    std::vector<ground0::DeskSource> sources(items_.size());
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+        const Ground0Item &item = items_[i];
+        if (item.command >= 0) continue;   // commands are not apps
+        sources[i].desktop_id = item.desktop_id;
+        sources[i].icon = item.icon;
+        sources[i].actions = item.actions;
+        sources[i].desk = item.desk;
+    }
+    tiles_ = ground0::desk_tiles(sources, desk_order_);
+    for (ground0::DeskTile &tile : tiles_)
+        if (tile.is_command) tile.icon = command_icon(tile.command);
+    // Keep the selected tile when the list changes, except the first: while
+    // apps are still loading, tile 0 stays the first tile.
+    const bool was_first = tile_ == 0;
+    tile_ = 0;
+    if (!was_first)
+        for (std::size_t i = 0; i < tiles_.size(); ++i)
+            if (tiles_[i].key == keep) tile_ = i;
+}
+
+void Ground0Home::bind_desk()
+{
+    const ground0::Theme &t = ground0::theme();
+    const std::size_t page = kGridCells;
+    if (tile_ >= tiles_.size()) tile_ = 0;
+    first_ = (tile_ / page) * page;
+    for (int i = 0; i < row_count_; ++i) {
+        Row &cell = rows_[i];
+        if (!cell.box) continue;
+        const std::size_t position = first_ + static_cast<std::size_t>(i);
+        if (position >= tiles_.size()) {
+            set_shown(cell.box, false);
+            continue;
+        }
+        set_shown(cell.box, true);
+        const ground0::DeskTile &tile = tiles_[position];
+        const bool on = position == tile_;
+        set_highlight(cell.box, on);
+        set_label(cell.name, tile.label.c_str());
+        set_text_color(cell.name, on ? t.sel_text : t.text);
+        set_icon(cell.icon, tile.icon, kCellIcon);
+    }
+    if (strip_left_ && tile_ < tiles_.size()) {
+        char buffer[96];
+        std::snprintf(buffer, sizeof(buffer), "%s  %zu of %zu", tiles_[tile_].label.c_str(), tile_ + 1,
+                      tiles_.size());
+        set_label(strip_left_, buffer);
+        set_text_color(strip_left_, t.strip_text);
+    }
+    if (strip_right_) {
+        const std::size_t updates = static_cast<std::size_t>(std::count_if(
+            items_.begin(), items_.end(), [](const Ground0Item &item) { return !item.next.empty(); }));
+        char buffer[48];
+        if (updates > 0)
+            std::snprintf(buffer, sizeof(buffer), updates == 1 ? "%zu update" : "%zu updates", updates);
+        else
+            std::snprintf(buffer, sizeof(buffer), "%s", t.name);
+        set_label(strip_right_, buffer);
+    }
+    set_label(chip_label_, "Enter open");
+}
+
+void Ground0Home::move_tile(int delta)
+{
+    const int count = static_cast<int>(tiles_.size());
+    if (count == 0) return;
+    const std::size_t old_page = tile_ / kGridCells;
+    tile_ = static_cast<std::size_t>(((static_cast<int>(tile_) + delta) % count + count) % count);
+    if (tile_ / kGridCells != old_page) release_icons();
+    bind();
+}
+
+Ground0Home::Action Ground0Home::open_tile(std::size_t index)
+{
+    if (index >= tiles_.size()) return Action::None;
+    const ground0::DeskTile &tile = tiles_[index];
+    if (tile.is_command) {
+        run_desk_command(tile.command);
+        return Action::Handled;
+    }
+    if (tile.source >= items_.size()) return Action::None;
+    launch_item_ = tile.source;
+    launch_action_ = tile.action;
+    note_launch(tile.source);
+    return Action::Launch;
+}
+
+void Ground0Home::run_desk_command(ground0::DeskCommand command)
+{
+    switch (command) {
+    case ground0::DeskCommand::Programs:
+        set_mode(Mode::Programs);
+        break;
+    case ground0::DeskCommand::Find:
+        open_search();
+        break;
+    case ground0::DeskCommand::Updates: {
+        std::size_t updates_tab = tabs_.size();
+        for (std::size_t i = 0; i < tabs_.size(); ++i)
+            if (tabs_[i].kind == TabKind::Updates) updates_tab = i;
+        if (updates_tab == tabs_.size()) {
+            launcher_toast().show("Everything is up to date");
+            break;
+        }
+        tab_index_ = updates_tab;
+        tab_restored_ = true;
+        save_settings();
+        set_mode(Mode::Programs);
+        refilter(0);
+        break;
+    }
+    case ground0::DeskCommand::Panel:
+        open_quick();
+        break;
+    case ground0::DeskCommand::Skins:
+        step_theme(1);
+        launcher_toast().show(ground0::theme().name);
+        break;
+    case ground0::DeskCommand::Radio:
+        toggle_radio();
+        break;
+    case ground0::DeskCommand::Hdmi:
+        run_command(kCmdDesktop);
+        break;
+    case ground0::DeskCommand::Wifi:
+        run_command(kCmdWifi);
+        break;
+    }
+}
+
+Ground0Home::Action Ground0Home::handle_desk_key(const struct key_item &item)
+{
+    const uint32_t code = item.semantic_key ? item.semantic_key : item.key_code;
+    if (item.key_state == KBD_KEY_RELEASED) {
+        if (is_bar_key(code)) {
+            return press_bar_key(code - KEY_F1);
+        }
+        return code == KEY_ENTER ? open_tile(tile_) : Action::None;
+    }
+
+    switch (code) {
+    case KEY_UP: move_tile(-kGridCols); return Action::Handled;
+    case KEY_DOWN: move_tile(kGridCols); return Action::Handled;
+    case KEY_LEFT: move_tile(-1); return Action::Handled;
+    case KEY_RIGHT: move_tile(1); return Action::Handled;
+    default: break;
+    }
+    if (item.key_state != KBD_KEY_PRESSED) return Action::None;
+    if (is_bar_key(code)) return Action::Handled;   // acts on release
+    if (code == KEY_SPACE) {
+        open_search();
+        return Action::Handled;
+    }
+    if (code == KEY_TAB) {   // page the bar
+        const std::size_t pages = ground0::bar_pages(bar_entries());
+        const bool back = item.mods & KBD_MOD_SHIFT;
+        bar_page_ = (bar_page_ + (back ? pages - 1 : 1)) % pages;
+        bind_bar();
+        return Action::Handled;
+    }
+    if (code == KEY_M) {
+        toggle_radio();
+        return Action::Handled;
+    }
+    if (code == KEY_Q) {
+        open_quick();
+        return Action::Handled;
+    }
+    if (code == KEY_T) {
+        const int step = (item.mods & KBD_MOD_SHIFT) ? -1 : 1;
+        step_theme(step);
+        return Action::Handled;
+    }
+    return Action::None;
+}
+
 // Search always uses the list layout: results include commands, whose names
 // do not fit under a grid icon.
 bool Ground0Home::grid_now() const
 {
-    return view_ == View::Grid && !searching_;
+    return view_ == View::Grid && !searching_ && mode_ == Mode::Programs;
 }
 
 void Ground0Home::set_searching(bool on)
 {
     if (searching_ == on) return;
     searching_ = on;
-    if (view_ == View::Grid) {
+    if (view_ == View::Grid || mode_ == Mode::Desk) {   // search always draws the list
         release_icons();
         first_ = 0;
         rebuild();
