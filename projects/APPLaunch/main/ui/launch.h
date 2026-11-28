@@ -35,12 +35,27 @@ struct page_t
 template <class PageT>
 inline constexpr page_t<PageT> page_v{};
 
+// One of an app's Desktop Actions, checked and resolved when apps load.
+struct app_action
+{
+    std::string Id;
+    std::string Name;
+    std::string Icon;   // resolved path; empty: the app's own icon
+    std::string Exec;   // passed DesktopExecIsSafe
+};
+
 struct app
 {
     std::string Name;
     std::string Icon;
     std::string Exec;
     std::function<void(Launch *)> launch;
+    // Starts another command line the way `launch` starts Exec (same terminal
+    // and root settings). Empty for built-in pages, which have no actions.
+    std::function<void(Launch *, const std::string &)> launch_exec;
+    std::string DesktopId;                 // .desktop file name without the suffix; empty for built-ins
+    std::vector<app_action> Actions;
+    std::vector<std::string> Desk;         // action ids offered as desktop tiles
 
     app(std::string name, std::string icon, std::string exec, bool terminal);
     app(std::string name, std::string icon, std::string exec, bool terminal, bool sysplause);
@@ -72,6 +87,9 @@ public:
     const app *app_at(std::size_t index) const;
     void select_app(std::size_t index);
     void launch_app();
+    // Starts the selected app's Desktop Action `action_id` instead of its main
+    // Exec. Does nothing when the app has no such action.
+    void launch_app_action(const std::string &action_id);
 
 private:
     friend struct app;

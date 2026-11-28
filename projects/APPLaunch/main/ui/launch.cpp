@@ -6,6 +6,8 @@
 
 #include "launch.h"
 
+#include <algorithm>
+
 #include "app_registry.h"
 #include "builtin_app_registry.hpp"
 #include "desktop_app_loader.hpp"
@@ -63,6 +65,27 @@ void Launch::launch_app()
         abort_page_launch();
     } catch (...) {
         SLOGE("Failed to launch app %s: unknown exception", selected->Name.c_str());
+        abort_page_launch();
+    }
+}
+
+void Launch::launch_app_action(const std::string &action_id)
+{
+    const app *selected = app_at_index(current_app);
+    if (!selected || !selected->launch_exec) return;
+    const auto action = std::find_if(selected->Actions.begin(), selected->Actions.end(),
+                                     [&](const app_action &a) { return a.Id == action_id; });
+    if (action == selected->Actions.end()) return;
+    // Copies: the app list can be rebuilt while an external app runs.
+    const std::string exec = action->Exec;
+    const auto run = selected->launch_exec;
+    try {
+        run(this, exec);
+    } catch (const std::exception &error) {
+        SLOGE("Failed to launch %s action %s: %s", selected->Name.c_str(), action_id.c_str(), error.what());
+        abort_page_launch();
+    } catch (...) {
+        SLOGE("Failed to launch %s action %s: unknown exception", selected->Name.c_str(), action_id.c_str());
         abort_page_launch();
     }
 }
@@ -242,8 +265,11 @@ void Launch::reload_home_icons()
 
     std::vector<std::string> icon_paths;
     icon_paths.reserve(app_list.size());
-    for (const app &item : app_list)
+    for (const app &item : app_list) {
         icon_paths.push_back(item.Icon);
+        for (const app_action &action : item.Actions)
+            if (!action.Icon.empty()) icon_paths.push_back(action.Icon);
+    }
     if (auto page = launch_page_.lock()) page->reload_home_icons(icon_paths);
 }
 

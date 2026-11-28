@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <string>
+#include <vector>
 
 int main()
 {
@@ -47,4 +48,41 @@ int main()
     assert(!parse_desktop_entry(
         "[Desktop Entry]\nName=" +
         std::string(DESKTOP_ENTRY_MAX_NAME_BYTES + 1, 'a') + "\nExec=python3\n"));
+
+    // Desktop Actions: only those named in Actions=, in that order, valid and
+    // unique. X-Ground0-Desk keeps only ids that are actions.
+    const auto suite = parse_desktop_entry(
+        "[Desktop Entry]\nName=Suite\nExec=/usr/bin/suite\n"
+        "Actions=b;a;missing;bad;a;noexec;\n"
+        "X-Ground0-Desk=a;missing;b;a;\n"
+        "[Desktop Action a]\nName=Alpha\nExec=/usr/bin/suite --screen a\nIcon=a.png\n"
+        "[Desktop Action b]\nName=Beta\nExec=/usr/bin/suite --screen b\n"
+        "[Desktop Action a]\nName=Second copy\nExec=/usr/bin/other\n"
+        "[Desktop Action bad]\nName=Bad\tName\nExec=x\n"
+        "[Desktop Action noexec]\nName=No Exec\n"
+        "[Desktop Action ../x]\nName=Path\nExec=x\n"
+        "[Desktop Action unlisted]\nName=Unlisted\nExec=x\n");
+    assert(suite);
+    assert(suite->exec == "/usr/bin/suite");   // action keys never leak into the entry
+    assert(suite->actions.size() == 2);
+    assert(suite->actions[0].id == "b" && suite->actions[0].name == "Beta" && suite->actions[0].icon.empty());
+    assert(suite->actions[1].id == "a" && suite->actions[1].exec == "/usr/bin/suite --screen a");
+    assert(suite->actions[1].icon == "a.png");
+    assert((suite->desk == std::vector<std::string>{"a", "b"}));
+
+    // A section before [Desktop Entry] still counts; no Actions= means none.
+    const auto early = parse_desktop_entry(
+        "[Desktop Action a]\nName=A\nExec=a\n[Desktop Entry]\nName=E\nExec=e\nActions=a\n");
+    assert(early && early->actions.size() == 1 && early->name == "E" && early->exec == "e");
+    const auto none = parse_desktop_entry(
+        "[Desktop Entry]\nName=E\nExec=e\nX-Ground0-Desk=a\n[Desktop Action a]\nName=A\nExec=a\n");
+    assert(none && none->actions.empty() && none->desk.empty());
+
+    std::string many = "[Desktop Entry]\nName=M\nExec=m\nActions=";
+    for (int i = 0; i < 20; ++i) many += "a" + std::to_string(i) + ";";
+    many += "\n";
+    for (int i = 0; i < 20; ++i)
+        many += "[Desktop Action a" + std::to_string(i) + "]\nName=N\nExec=m " + std::to_string(i) + "\n";
+    const auto capped = parse_desktop_entry(many);
+    assert(capped && capped->actions.size() == DESKTOP_ENTRY_MAX_ACTIONS);
 }

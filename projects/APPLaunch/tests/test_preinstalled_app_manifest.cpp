@@ -38,5 +38,5 @@ int main()
         entries, "zclaw.desktop", zclaw));
     assert(!preinstalled_app_manifest_contains(
         entries, "downloaded.desktop", DesktopEntry{
-            "Downloaded", "downloaded.png", "/usr/bin/downloaded", false, false}));
+            "Downloaded", "downloaded.png", "/usr/bin/downloaded", false, false, {}, {}}));
 }

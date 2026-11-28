@@ -24,6 +24,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -104,6 +105,39 @@ std::vector<PreinstalledDesktopApp> load_preinstalled_app_manifest(
                               });
     if (read_code != 0) return {};
     return parse_preinstalled_app_manifest(contents);
+}
+
+// Copies the entry's Desktop Actions onto the loaded app. Each action Exec
+// gets the same safety check as the main Exec, and its icon the same path
+// check; an action that fails is left out and the app still loads.
+void add_desktop_actions(app &loaded, const DesktopAppCandidate &candidate)
+{
+    constexpr std::string_view suffix = ".desktop";
+    loaded.DesktopId = candidate.filename.substr(0, candidate.filename.size() - suffix.size());
+    for (const DesktopAction &action : candidate.entry.actions) {
+        int safe_code = -1;
+        std::string unsafe_reason;
+        cp0_signal_process_api({"DesktopExecIsSafe", action.exec}, [&](int code, std::string data) {
+            safe_code = code;
+            unsafe_reason = std::move(data);
+        });
+        if (safe_code != 0) {
+            std::fprintf(stderr, "applications_load: %s: skip action %s (unsafe Exec: %s)\n",
+                         candidate.filename.c_str(), action.id.c_str(), unsafe_reason.c_str());
+            continue;
+        }
+        const std::string icon_path = launcher_platform::path(action.icon);
+        if (!action.icon.empty() && icon_path.empty()) {
+            std::fprintf(stderr, "applications_load: %s: skip action %s (invalid Icon)\n",
+                         candidate.filename.c_str(), action.id.c_str());
+            continue;
+        }
+        loaded.Actions.push_back({action.id, action.name, icon_path, action.exec});
+    }
+    for (const std::string &id : candidate.entry.desk) {
+        for (const app_action &action : loaded.Actions)
+            if (action.Id == id) loaded.Desk.push_back(id);
+    }
 }
 
 } // namespace
@@ -244,6 +278,7 @@ void launcher_append_desktop_apps(std::list<app> &apps)
 
             apps.emplace_back(candidate.entry.name, candidate.icon_path, candidate.entry.exec,
                               candidate.entry.terminal, candidate.entry.sysplause);
+            add_desktop_actions(apps.back(), candidate);
             ++appended;
         }
         launcher_app_registry_commit_dynamic_refresh();

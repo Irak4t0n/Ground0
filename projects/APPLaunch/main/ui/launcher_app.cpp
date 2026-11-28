@@ -11,21 +11,23 @@
 app::app(std::string name, std::string icon, std::string exec, bool terminal)
     : Name(std::move(name)), Icon(std::move(icon)), Exec(exec)
 {
-    launch = [exec = std::move(exec), terminal](Launch *owner) {
-        if (!owner || exec.empty()) return;
-        if (terminal) owner->launch_Exec_in_terminal(exec);
-        else owner->launch_Exec(exec);
+    launch_exec = [terminal](Launch *owner, const std::string &line) {
+        if (!owner || line.empty()) return;
+        if (terminal) owner->launch_Exec_in_terminal(line);
+        else owner->launch_Exec(line);
     };
+    launch = [exec = std::move(exec), run = launch_exec](Launch *owner) { run(owner, exec); };
 }
 
 app::app(std::string name, std::string icon, std::string exec, bool terminal, bool sysplause)
     : Name(std::move(name)), Icon(std::move(icon)), Exec(exec)
 {
-    launch = [exec = std::move(exec), terminal, sysplause](Launch *owner) {
-        if (!owner || exec.empty()) return;
-        if (terminal) owner->launch_Exec_in_terminal(exec, sysplause);
-        else owner->launch_Exec(exec);
+    launch_exec = [terminal, sysplause](Launch *owner, const std::string &line) {
+        if (!owner || line.empty()) return;
+        if (terminal) owner->launch_Exec_in_terminal(line, sysplause);
+        else owner->launch_Exec(line);
     };
+    launch = [exec = std::move(exec), run = launch_exec](Launch *owner) { run(owner, exec); };
 }
 
 app::app(std::string name,
@@ -36,11 +38,12 @@ app::app(std::string name,
          bool run_as_root)
     : Name(std::move(name)), Icon(std::move(icon)), Exec(exec)
 {
-    launch = [exec = std::move(exec), terminal, sysplause, run_as_root](Launch *owner) {
-        if (!owner || exec.empty()) return;
-        if (terminal) owner->launch_Exec_in_terminal(exec, sysplause);
-        else owner->launch_Exec(exec, run_as_root);
+    launch_exec = [terminal, sysplause, run_as_root](Launch *owner, const std::string &line) {
+        if (!owner || line.empty()) return;
+        if (terminal) owner->launch_Exec_in_terminal(line, sysplause);
+        else owner->launch_Exec(line, run_as_root);
     };
+    launch = [exec = std::move(exec), run = launch_exec](Launch *owner) { run(owner, exec); };
 }
 
 app::app(std::string name,
@@ -52,10 +55,11 @@ app::app(std::string name,
          TerminalHelpFactory help_factory)
     : Name(std::move(name)), Icon(std::move(icon)), Exec(exec)
 {
-    launch = [exec = std::move(exec), terminal, sysplause, run_as_root,
-              help_factory](Launch *owner) {
-        if (!owner || exec.empty()) return;
-        if (terminal) owner->launch_Exec_in_terminal(exec, sysplause, help_factory);
-        else owner->launch_Exec(exec, run_as_root);
+    launch_exec = [terminal, sysplause, run_as_root, help_factory](Launch *owner,
+                                                                   const std::string &line) {
+        if (!owner || line.empty()) return;
+        if (terminal) owner->launch_Exec_in_terminal(line, sysplause, help_factory);
+        else owner->launch_Exec(line, run_as_root);
     };
+    launch = [exec = std::move(exec), run = launch_exec](Launch *owner) { run(owner, exec); };
 }
