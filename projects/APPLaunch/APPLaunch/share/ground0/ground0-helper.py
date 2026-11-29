@@ -293,6 +293,32 @@ def heal():
     return 0
 
 
+def wanted_updates(hero, uuids):
+    """The updates asked for, decided by this helper's own version comparison.
+
+    0Hero's engine installs them, but its own list is not used to choose: 0Hero
+    1.0.0 reads "0.1.0-rev10" and "0.1.0-rev11" as the same version, so an app
+    whose new version differs only in such a suffix stayed in the Updates list
+    for good ("nothing to update").
+    """
+    installed = hero.installed_apps()
+    apps = hero.registry_apps()
+    by_uuid = {a["uuid"]: a for a in apps if a.get("uuid")}
+    by_package = {(a.get("download") or {}).get("package"): a for a in apps}
+    found = []
+    for uuid, (package, have) in installed.items():
+        app = by_uuid.get(uuid) or by_package.get(package)
+        if not app or not app.get("uuid") or not app.get("version"):
+            continue
+        if app["uuid"] not in uuids and uuid not in uuids:
+            continue
+        if vtuple(app["version"]) > vtuple(have):
+            found.append(hero.Update(app["uuid"], app.get("title") or package, package, have, app["version"]))
+    own = getattr(hero, "SELF_PACKAGE", "")
+    found.sort(key=lambda u: (u.package == own, u.title.lower()))   # 0Hero itself last
+    return found
+
+
 def apply_updates(uuids):
     os.makedirs(CACHE, exist_ok=True)
     open(LOG, "w").close()
@@ -311,7 +337,10 @@ def apply_updates(uuids):
             log("RESULT failed needs passwordless sudo")
             return 4
         log("STATUS checking for updates")
-        wanted = [u for u in hero.find_updates() if u.uuid in uuids]
+        try:
+            wanted = wanted_updates(hero, uuids)
+        except (AttributeError, KeyError, TypeError, ValueError):   # a 0Hero with a different shape
+            wanted = [u for u in hero.find_updates() if u.uuid in uuids]
         if not wanted:
             log("RESULT ok nothing to update")
             return 0
