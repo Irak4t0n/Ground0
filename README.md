@@ -167,3 +167,12 @@ The classic skin names are trademarks of their owners and are used only to descr
 Ground0's source code is MIT, the same as the upstream launcher ([LICENSE](LICENSE)).
 
 The **compiled** launcher links one GPL-3.0-only component from upstream (tree.hh), so the binary package is distributed under the GNU GPL version 3, with this repository as its source. The full picture, including the 1999 Online skins and the fonts, is in [ground0/NOTICE.md](ground0/NOTICE.md).
+
+## 1999 Online built in (work in progress, branch `merge-1999`)
+
+GoatsAndMonkeys' [1999 Online](https://github.com/GoatsAndMonkeys/1999-online) is compiled
+into the home screen on this branch: a 1999 Online tab, Buddy List, Mesh Space, MeshAmp,
+MonsterMesh and Mailbox as built-in screens, and the number row (`1`-`0`) to open them
+from anywhere. See [`ground0/suite/`](ground0/suite/README.md) for how it is put together
+and the licence of the combined build (GPL-3.0-or-later), and
+[`ground0/monstermesh/`](ground0/monstermesh/README.md) for the MonsterMesh daemon.

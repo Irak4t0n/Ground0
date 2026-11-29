@@ -1,0 +1,15 @@
+[Unit]
+Description=MonsterMesh Daemon (LoRa through MeshZero when the cap is on, MQTT otherwise)
+After=network-online.target meshzero.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/monstermesh/bin/mm-run
+Restart=always
+RestartSec=3
+User=irak4t0n
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -7,6 +7,8 @@
 #include "ui_launch_page.h"
 
 #include "ground0_radio.hpp"
+#include "ground0_suite.h"
+#include "ground0_theme.hpp"
 #include "launch.h"
 #include "ui_loading.h"
 
@@ -199,6 +201,36 @@ void UILaunchPage::on_app_clicked(lv_event_t *event) noexcept
 {
     try {
         if (UILaunchPage *self = page_from_event(event)) self->launch_selected_app();
+    } catch (...) {
+    }
+}
+
+bool UILaunchPage::open_suite(const char *slug)
+{
+    if (!ground0::suite::built_in()) return false;
+    if (!ground0::suite::open(slug, ground0::theme().id)) return false;
+    // Keys are delivered to the active screen, which is now 1999 Online's.
+    lv_obj_add_event_cb(lv_screen_active(), on_suite_key, (lv_event_code_t)LV_EVENT_KEYBOARD, this);
+    if (!suite_watch_) suite_watch_ = lv_timer_create(on_suite_watch, 100, this);
+    return true;
+}
+
+void UILaunchPage::on_suite_key(lv_event_t *event) noexcept
+{
+    const struct key_item *elm = static_cast<const struct key_item *>(lv_event_get_param(event));
+    if (elm) ground0::suite::key(elm->key_code, elm->codepoint, elm->key_state);
+}
+
+// The user backed out of 1999 Online: the home screen is showing again.
+void UILaunchPage::on_suite_watch(lv_timer_t *timer) noexcept
+{
+    try {
+        UILaunchPage *self = static_cast<UILaunchPage *>(lv_timer_get_user_data(timer));
+        if (!self || !ground0::suite::take_closed()) return;
+        self->suite_watch_ = nullptr;
+        lv_timer_delete(timer);
+        self->show_home_screen();
+        if (self->ground0_ && self->ground0_->valid()) self->ground0_->resume();
     } catch (...) {
     }
 }

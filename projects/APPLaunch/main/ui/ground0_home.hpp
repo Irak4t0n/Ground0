@@ -34,6 +34,8 @@ struct Ground0Item
     std::string have;     // installed version
     std::string next;     // newer version available, or empty
     int command = -1;     // >= 0: a Ground0 command shown in search, not an app
+    int desk = -1;        // >= 0: its place on the 1999 Online desktop
+    bool desk_only = false;   // a desktop tile for a command: never a search result
 };
 
 class Ground0Home
@@ -45,7 +47,7 @@ public:
 
     enum class Action { None, Handled, Launch };
     enum class View { List, Grid };
-    enum class TabKind { Favs, All, Recent, Updates, Category };
+    enum class TabKind { Desk, Favs, All, Recent, Updates, Category };
 
     Ground0Home(lv_obj_t *parent, IconLookup lookup);
     ~Ground0Home();
@@ -79,6 +81,7 @@ private:
         lv_obj_t *icon = nullptr;
         lv_obj_t *mark = nullptr;   // favourite marker
         lv_obj_t *badge = nullptr;  // update available
+        lv_obj_t *key = nullptr;    // number key that opens this desktop tile
     };
 
     void load_settings();
@@ -100,6 +103,8 @@ private:
     void move(int delta);
     void refilter(std::size_t keep_item);
     void switch_tab(int step);
+    bool go_tab(TabKind kind);
+    void relayout(bool was_grid);
     void rebuild_tabs(std::string keep_label);
     TabKind tab_kind() const;
     const std::string &tab_label() const;
@@ -185,6 +190,10 @@ private:
     std::size_t selected_ = 0;   // position in visible_
     std::size_t first_ = 0;      // first shown position (list) or page start (grid)
     bool searching_ = false;
+    bool layout_grid_ = false;   // the layout rebuild() last built
+    bool layout_desk_ = false;   // ... and whether it is the desktop's tile layout
+    std::size_t direct_ = static_cast<std::size_t>(-1);   // item picked by a number key, until the next key
+    bool desk_now() const;
     struct TabDef
     {
         TabKind kind;

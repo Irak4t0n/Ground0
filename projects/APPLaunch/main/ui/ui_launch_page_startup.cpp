@@ -5,6 +5,7 @@
  */
 
 #include "ui_launch_page.h"
+#include "ground0_suite.h"
 
 #include "launcher_platform.hpp"
 #include "lvgl/src/widgets/gif/lv_gif.h"
@@ -32,6 +33,8 @@ void UILaunchPage::show_home_screen()
 {
     stop_startup_presentation();
     if (!screen()) return;
+    // Home was forced (Esc held) while a 1999 Online screen was in front.
+    if (ground0::suite::active()) ground0::suite::close();
     SLOGI("[HOME] loading launcher home screen");
     use_bold_home_title_font();
     lv_disp_load_scr(screen());

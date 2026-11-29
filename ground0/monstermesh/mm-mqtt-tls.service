@@ -1,0 +1,13 @@
+[Unit]
+Description=MonsterMesh: TLS doorway to the MQTT broker for the radio node (this device only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/monstermesh/bin/.venv/bin/python3 /opt/monstermesh/bin/mm-mqtt-tls.py
+Restart=always
+RestartSec=5
+User=irak4t0n
+
+[Install]
+WantedBy=multi-user.target

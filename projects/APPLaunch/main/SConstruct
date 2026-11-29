@@ -21,7 +21,9 @@ rootfs_path=Path(os.environ.get("CONFIG_TOOLCHAIN_SYSROOT", ""))
 SRCS = []
 INCLUDE = []
 PRIVATE_INCLUDE = []
-REQUIREMENTS = ['cp0_lvgl', 'eventpp', 'utilities', 'lvgl_component', 'freetype', 'pthread']
+# suite1999 first: a static library is searched once, so it has to come before
+# the libraries it takes symbols from (LVGL's fonts among them).
+REQUIREMENTS = ['suite1999', 'cp0_lvgl', 'eventpp', 'utilities', 'lvgl_component', 'freetype', 'pthread']
 # REQUIREMENTS = []
 STATIC_LIB = []
 DYNAMIC_LIB = []

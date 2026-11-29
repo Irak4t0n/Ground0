@@ -26,6 +26,8 @@ public:
     ~UILaunchPage();
 
     void show_home_screen();
+    // 1999 Online built in: show one of its screens over the home screen.
+    bool open_suite(const char *slug);
     void load_home_screen();
     void start_startup_gif();
     void create_screen();
@@ -84,6 +86,9 @@ private:
     void sync_ground0();
     void settle_radio_debt();
     void settle_dongle_debt();
+    static void on_suite_key(lv_event_t *event) noexcept;
+    static void on_suite_watch(lv_timer_t *timer) noexcept;
+    lv_timer_t *suite_watch_ = nullptr;
     void switch_left();
     void switch_right();
     void fill_left_entering_slot(lv_obj_t *panel, lv_obj_t *label);

@@ -5,6 +5,8 @@
  */
 
 #include "launch.h"
+#include "ground0_suite.h"
+#include "launcher_platform.hpp"
 
 #include "app_registry.h"
 #include "builtin_app_registry.hpp"
@@ -244,6 +246,10 @@ void Launch::reload_home_icons()
     icon_paths.reserve(app_list.size());
     for (const app &item : app_list)
         icon_paths.push_back(item.Icon);
+    // The 1999 Online desktop has five tiles that are not apps (see Ground0Home).
+    if (ground0::suite::built_in())
+        for (const char *tile : {"programs", "find", "updates", "control", "skins"})
+            icon_paths.push_back(launcher_platform::path(std::string("share/images/ground0_desk_") + tile + ".png"));
     if (auto page = launch_page_.lock()) page->reload_home_icons(icon_paths);
 }
 
@@ -308,6 +314,29 @@ void Launch::rebuild_builtin_apps()
     app_list.clear();
 
     launcher_append_enabled_builtin_apps(app_list);
+
+    // 1999 Online built in: its screens are launcher entries of their own. Each
+    // carries the Exec line the standalone package uses for the same screen, so
+    // that package's own entries are dropped as duplicates when both are there,
+    // and everything keyed on Exec (the radio hand-over, favourites) agrees.
+    if (ground0::suite::built_in()) {
+        static const struct { const char *name, *slug, *icon; } kSuite[] = {
+            {"Buddy List", "buddies", "buddies"}, {"Mailbox", "mailbox", "mailbox"},
+            {"MeshAmp", "amp", "amp"},            {"MonsterMesh", "monstermesh", "monstermesh"},
+            {"Mesh Space", "space", "space"},     {"1999 Online", "", "desktop"},
+        };
+        for (const auto &entry : kSuite) {
+            const std::string slug = entry.slug;
+            const std::string exec = slug.empty() ? std::string("/usr/bin/1999online")
+                                                  : "/usr/bin/1999online --screen " + slug + " --exit-on-back";
+            app_list.emplace_back(entry.name,
+                                  launcher_platform::path(std::string("share/images/ground0_suite_") + entry.icon + ".png"),
+                                  exec, false);
+            app_list.back().launch = [slug](Launch *self) {
+                if (auto page = self->launch_page_.lock()) page->open_suite(slug.c_str());
+            };
+        }
+    }
 
     fixed_count = app_list.size();
     current_app = normalized_app_index(current_app);

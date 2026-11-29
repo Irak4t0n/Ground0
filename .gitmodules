@@ -18,3 +18,9 @@
 [submodule "projects/Keyboard-Guide/main_Keyboard-Guide"]
 	path = projects/Keyboard-Guide/main_Keyboard-Guide
 	url = https://github.com/CardputerZero/Keyboard-Guide.git
+[submodule "ground0/suite/1999-online"]
+	path = ground0/suite/1999-online
+	url = https://github.com/GoatsAndMonkeys/1999-online.git
+[submodule "ground0/suite/monster_mesh"]
+	path = ground0/suite/monster_mesh
+	url = https://github.com/GoatsAndMonkeys/monster_mesh.git

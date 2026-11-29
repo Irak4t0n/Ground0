@@ -1,0 +1,83 @@
+# SPDX-FileCopyrightText: 2026 Irak4t0n
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# 1999 Online built into the launcher (see ground0/suite/include/ground0_suite.h).
+#
+# Sources come from two pinned sub-repositories:
+#   ground0/suite/1999-online    GoatsAndMonkeys/1999-online
+#   ground0/suite/monster_mesh   GoatsAndMonkeys/monster_mesh (the game engine)
+# Without them (a plain checkout, no submodules) the launcher still builds:
+# a stand-in is compiled and ground0::suite::built_in() says false.
+#
+# 1999 Online's own start-up is left out (src/main.cpp, src/core/application.cpp,
+# src/app, src/platform/linux_input.cpp, screenshot_service.cpp): the launcher
+# owns the display and the keyboard. ground0/suite/host does that job here.
+Import("env")
+import os
+
+with open(env["PROJECT_TOOL_S"]) as f:
+    exec(f.read())
+
+_root = os.path.normpath(os.path.join(str(ADir('.')), '..', '..', 'ground0', 'suite'))
+_app = os.path.join(_root, '1999-online', 'src')
+_engine = os.path.join(_root, 'monster_mesh', 'monster_mesh_pi', 'src')
+_have = os.path.isfile(os.path.join(_app, 'core', 'router.cpp')) and \
+    os.path.isfile(os.path.join(_engine, 'shared', 'BreedingApp.cpp'))
+if os.environ.get('GROUND0_SUITE', '1') == '0':
+    _have = False
+
+
+def _sources(folder, skip=()):
+    found = []
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(('.cpp', '.c')) and name not in skip:
+            found.append(env.File(os.path.join(folder, name)))
+    return found
+
+
+SRCS = []
+INCLUDE = [os.path.join(_root, 'include')]
+PRIVATE_INCLUDE = []
+REQUIREMENTS = ['lvgl_component', 'utilities', 'pthread']
+DEFINITIONS = []
+DEFINITIONS_PRIVATE = []
+
+if _have:
+    print('-- 1999 Online suite: built in')
+    SRCS += [env.File(os.path.join(_root, 'host', 'ground0_suite.cpp'))]
+    for part in ('view', 'ui', 'screens', 'backend', 'sprites', 'logger'):
+        SRCS += _sources(os.path.join(_app, part))
+    SRCS += _sources(os.path.join(_app, 'core'), skip=('application.cpp',))
+    SRCS += [env.File(os.path.join(_app, 'platform', 'device_status.cpp'))]
+    for path in ('shared/BreedingApp.cpp', 'battle/Gen1BattleEngine.cpp', 'battle/LordGyms.cpp',
+                 'battle/LordLogic.cpp', 'battle/LordE4.cpp', 'battle/LordSave.cpp', 'terminal/puff.c'):
+        SRCS += [env.File(os.path.join(_engine, *path.split('/')))]
+    PRIVATE_INCLUDE += [_app] + [os.path.join(_app, part) for part in
+                                 ('app', 'platform', 'view', 'core', 'ui', 'screens', 'backend', 'sprites', 'logger')]
+    PRIVATE_INCLUDE += [os.path.join(_engine, part) for part in ('shared', 'battle', 'terminal')]
+    # fmt, header-only: the SDK carries it, but only some build configurations
+    # switch its component on, so it is taken from there directly.
+    PRIVATE_INCLUDE += [os.path.normpath(os.path.join(str(ADir('.')), '..', '..', 'SDK', 'components',
+                                                      'utilities', 'party', 'fmt', 'include'))]
+    DEFINITIONS += ['-DGROUND0_SUITE=1']
+    DEFINITIONS_PRIVATE += ['-include ' + os.path.join(_root, 'host', 'suite_prefix.h'), '-DFMT_HEADER_ONLY=1', '-w']
+else:
+    print('-- 1999 Online suite: not built in (sources missing or GROUND0_SUITE=0)')
+    SRCS += [env.File(os.path.join(_root, 'host', 'ground0_suite_none.cpp'))]
+
+env["COMPONENTS"].append(
+    {
+        "target": os.path.basename(env["component_dir"]),
+        "SRCS": SRCS,
+        "INCLUDE": INCLUDE,
+        "PRIVATE_INCLUDE": PRIVATE_INCLUDE,
+        "REQUIREMENTS": REQUIREMENTS,
+        "STATIC_LIB": [],
+        "DYNAMIC_LIB": [],
+        "DEFINITIONS": DEFINITIONS,
+        "DEFINITIONS_PRIVATE": DEFINITIONS_PRIVATE,
+        "LDFLAGS": [],
+        "LINK_SEARCH_PATH": [],
+        "REGISTER": "static",
+    }
+)

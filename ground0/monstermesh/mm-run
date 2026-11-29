@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# MonsterMesh daemon for the Cardputer.
+#   LoRa cap on and MeshZero running -> through the radio (LoRa when in range);
+#                                       the node itself also links the MonsterMesh
+#                                       channel to the MonsterMesh MQTT broker.
+#   otherwise                        -> straight to the MQTT broker over the internet.
+# The mode is checked every 15 s and the daemon is restarted in the other mode
+# when the cap goes on or off, or the radio is handed to another app.
+BIN=/opt/monstermesh/bin
+STATE=/var/lib/monstermesh
+PY=$BIN/.venv/bin/python3
+mode() {
+    if systemctl is-active --quiet meshzero && meshzerod hw present >/dev/null 2>&1; then echo lora; else echo mqtt; fi
+}
+
+M0=$(mode)
+if [ "$M0" = lora ]; then
+    echo "LoRa cap attached: using the radio"
+    sleep 5
+    if [ ! -f "$STATE/channel-ok" ]; then
+        echo "adding the MonsterMesh channel to the node"
+        # Writing a channel makes the radio restart, which drops the connection and
+        # makes the script exit non-zero even when it worked: go by what it reported.
+        out=$("$PY" "$BIN/mesh_relay_tcp.py" setup_mm_channel.py /dev/null 2>&1)
+        echo "$out" | grep -vi "psk"
+        case "$out" in
+        *"Added MonsterMesh channel"*|*"MonsterMesh channel already exists"*) touch "$STATE/channel-ok"; sleep 12 ;;
+        *) echo "channel setup failed, trying again shortly"; sleep 20; exit 1 ;;
+        esac
+    fi
+    if [ ! -f "$STATE/node-mqtt-ok" ]; then
+        out=$("$PY" "$BIN/mm-node-mqtt.py" 2>&1)
+        echo "$out" | grep "node-mqtt"
+        case "$out" in
+        *"no change needed"*) touch "$STATE/node-mqtt-ok" ;;
+        *"applied:"*) touch "$STATE/node-mqtt-ok"; sleep 12 ;;
+        *) echo "node MQTT setup failed, carrying on with LoRa only" ;;
+        esac
+    fi
+    RELAY=$BIN/mesh_relay_tcp.py
+else
+    echo "no radio available: using the MonsterMesh MQTT broker"
+    [ -s "$STATE/node-id" ] && MM_NODE_ID=$(cat "$STATE/node-id") && export MM_NODE_ID
+    RELAY=$BIN/mqtt_relay.py
+fi
+
+"$BIN/mmd" --relay "$RELAY" /dev/null "$STATE/saves" &
+M=$!
+trap 'kill $M 2>/dev/null; wait $M 2>/dev/null; exit 0' TERM INT
+while kill -0 $M 2>/dev/null; do
+    sleep 15 &
+    wait $!
+    NOW=$(mode)
+    if [ "$NOW" != "$M0" ]; then
+        # Give a restarting radio a moment before deciding it is really gone.
+        sleep 8; NOW=$(mode)
+        if [ "$NOW" != "$M0" ]; then
+            echo "switching from $M0 to $NOW"
+            kill $M 2>/dev/null; wait $M 2>/dev/null
+            exit 0
+        fi
+    fi
+done
+exit 1

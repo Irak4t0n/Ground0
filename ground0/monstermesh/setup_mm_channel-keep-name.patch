@@ -1,0 +1,12 @@
+--- setup_mm_channel.py	2026-11-27 17:05:22.737658140 -0600
++++ setup_mm_channel.py	2026-11-28 22:00:28.914544717 -0600
+@@ -135,5 +135,8 @@
+         cur_long  = getattr(node, "owner", None)
+         cur_long  = cur_long.long_name if cur_long else ""
+-        if cur_long != OWNER_LONG:
++        # Ground0: the node keeps its own name unless MM_SET_OWNER=1 asks for the rename.
++        if os.environ.get("MM_SET_OWNER") != "1":
++            log(f"Keeping owner name '{cur_long}'")
++        elif cur_long != OWNER_LONG:
+             log(f"Setting owner: longName='{OWNER_LONG}' shortName='{OWNER_SHORT}'")
+             node.setOwner(OWNER_LONG, OWNER_SHORT)
