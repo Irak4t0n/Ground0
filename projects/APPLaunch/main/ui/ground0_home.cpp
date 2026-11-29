@@ -414,6 +414,16 @@ Ground0Home::Ground0Home(lv_obj_t *parent, IconLookup lookup)
     rebuild();
     update_status();
     request_index();
+    // An install that was cut short (a package restarted the launcher from its own
+    // install script, power was lost) leaves the Store refusing every later update.
+    // Put it right now, in the background; the helper does nothing when all is well.
+    {
+        const std::string helper = helper_path();
+        if (access(helper.c_str(), R_OK) == 0) {
+            const char *argv[] = {"python3", helper.c_str(), "heal", nullptr};
+            ground0::run_background(argv);
+        }
+    }
     // A free-radio app was still open when Ground0 last stopped: give the radio back now.
     ground0::Radio &radio = ground0::Radio::instance();
     if (radio.owed()) {

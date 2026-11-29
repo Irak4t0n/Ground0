@@ -5,6 +5,8 @@
 
   ground0-helper.py index            write ~/.cache/ground0/index.tsv
   ground0-helper.py apply UUID...    update those store apps through 0Hero
+  ground0-helper.py heal             finish an install that was cut short and
+                                     clear the Store's record of it
 
 index.tsv has one line per launcher entry:
     exec <TAB> category <TAB> uuid <TAB> installed version <TAB> new version <TAB> title
@@ -14,11 +16,18 @@ Categories come from the CardputerZero store registry. Apps the store does
 not know fall back to their .desktop Categories, then to "Other".
 Updates are applied by 0Hero's engine (zerohero_core), so the Store's own
 transaction flow is used; without 0Hero installed, "apply" reports that.
+
+"apply" and "heal" hand themselves to a systemd unit of their own. An update
+runs underneath the launcher, and some packages restart the launcher from
+their install script; systemd would then kill the install together with the
+launcher and leave the package half set up and the Store locked. In its own
+unit the work carries on whatever happens to the launcher.
 """
 import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +37,9 @@ CACHE = os.environ.get("GROUND0_CACHE_DIR") or os.path.join(HOME, ".cache", "gro
 INDEX = os.path.join(CACHE, "index.tsv")
 REGISTRY_CACHE = os.path.join(CACHE, "registry.json")
 LOG = os.path.join(CACHE, "update.log")
+HEAL_LOG = os.path.join(CACHE, "heal.log")
+HEAL_STAMP = os.path.join(CACHE, "heal.stamp")
+HEAL_EVERY = 120      # seconds; a healed package may restart the launcher, which asks again
 STORE_STATE = os.environ.get("GROUND0_STORE_STATE") or os.path.join(HOME, ".local", "share", "cardputerzero-appstore")
 APPS_DIR = os.environ.get("GROUND0_APPS_DIR", "/usr/share/APPLaunch/applications")
 REGISTRY_URL = "https://cardputerzero.github.io/generated/registry.json"
@@ -165,6 +177,122 @@ def log(message):
         out.write(message.rstrip("\n") + "\n")
 
 
+def hand_over(arguments):
+    """Start this helper again in a systemd unit of its own. True when that worked."""
+    if os.environ.get("GROUND0_DETACHED") == "1":
+        return False
+    runner = shutil.which("systemd-run")
+    if not runner or not os.environ.get("XDG_RUNTIME_DIR"):
+        return False
+    command = [runner, "--user", "--quiet", "--collect", "--setenv=GROUND0_DETACHED=1"]
+    for name in ("GROUND0_CACHE_DIR", "GROUND0_STORE_STATE", "GROUND0_APPS_DIR"):
+        if os.environ.get(name):
+            command.append("--setenv=%s=%s" % (name, os.environ[name]))
+    command += [sys.executable or "python3", os.path.abspath(__file__)] + list(arguments)
+    try:
+        return subprocess.run(command, timeout=20, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def package_work_running():
+    """True while dpkg or apt is busy: somebody else's install is not ours to finish."""
+    for name in ("dpkg", "apt", "apt-get"):
+        try:
+            if subprocess.run(["pgrep", "-x", name], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=10).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def store_work_running():
+    """True while the Store, 0Hero or another update of ours is at work."""
+    for pattern in ("M5CardputerZero-AppStore", "zerohero", "ground0-helper.py apply"):
+        try:
+            found = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, timeout=10).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if [pid for pid in found if pid.isdigit() and int(pid) != os.getpid()]:
+            return True
+    return False
+
+
+def cut_short(listing=None):
+    """Packages dpkg left unpacked or half configured (an install that was interrupted)."""
+    if listing is None:
+        try:
+            listing = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\n"],
+                                     capture_output=True, text=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+    names = []
+    for line in listing.splitlines():
+        state, _, name = line.partition("\t")
+        if len(state) >= 2 and state[1] in ("U", "F") and name.strip():
+            names.append(name.strip())
+    return names
+
+
+def finish_packages(note=lambda message: None):
+    """Finish what an interrupted install left behind. True when nothing is left half done."""
+    names = cut_short()
+    if not names:
+        return True
+    note("finishing %s" % ", ".join(names))
+    environment = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    try:
+        subprocess.run(["sudo", "-n", "dpkg", "--configure"] + names, env=environment, timeout=900,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    left = cut_short()
+    if left:
+        note("still unfinished: %s" % ", ".join(left))
+    return not left
+
+
+def heal():
+    """Run at launcher start: put right an install that was cut short, without being asked."""
+    os.makedirs(CACHE, exist_ok=True)
+    try:
+        if time.time() - os.path.getmtime(HEAL_STAMP) < HEAL_EVERY:
+            return 0
+    except OSError:
+        pass
+    if package_work_running() or store_work_running():
+        return 0
+
+    def note(message):
+        with open(HEAL_LOG, "a") as out:
+            out.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
+
+    # A record that is only seconds old belongs to an install that is still starting.
+    try:
+        pending = time.time() - os.path.getmtime(os.path.join(STORE_STATE, "pending-package.json")) > 60
+    except OSError:
+        pending = False
+    if not cut_short() and not pending:
+        return 0
+    open(HEAL_STAMP, "w").close()
+    finish_packages(note)
+    if pending and os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
+        sys.path.insert(0, ZEROHERO_DIR)
+        try:
+            import zerohero_core as hero
+            if hero.store_busy():
+                note("Store record cleared" if hero.repair_pending() else "Store record could not be cleared")
+        except Exception as error:
+            note("Store record not checked: %s" % str(error)[:120])
+    try:
+        build_index()
+    except Exception:
+        pass
+    return 0
+
+
 def apply_updates(uuids):
     os.makedirs(CACHE, exist_ok=True)
     open(LOG, "w").close()
@@ -174,6 +302,8 @@ def apply_updates(uuids):
     sys.path.insert(0, ZEROHERO_DIR)
     try:
         import zerohero_core as hero
+        if not package_work_running():
+            finish_packages(lambda message: log("STATUS " + message))
         if hero.store_busy() and not hero.repair_pending():
             log("RESULT failed the Store has an unfinished transaction")
             return 3
@@ -220,7 +350,13 @@ def main(argv):
             return 1
         return 0
     if len(argv) >= 2 and argv[0] == "apply":
+        if hand_over(argv):
+            return 0
         return apply_updates(set(argv[1:]))
+    if len(argv) >= 1 and argv[0] == "heal":
+        if hand_over(argv):
+            return 0
+        return heal()
     print(__doc__)
     return 64
 

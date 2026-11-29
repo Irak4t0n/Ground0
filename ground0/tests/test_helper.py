@@ -127,6 +127,48 @@ os.remove(os.path.join(cache, "registry.json"))
 helper.REGISTRY_URL = "file:///nonexistent/registry.json"
 check("no Store files", sorted(index()), ["Alpha", "Beta", "Tab bed"])
 
+
+# --- an install that was cut short -------------------------------------------
+listing = "ii \tgood\niF \thalf-configured\niU \tunpacked\nrc \tremoved\nii \talso-good\n\n"
+check("half-configured and unpacked packages are found", helper.cut_short(listing), ["half-configured", "unpacked"])
+check("a clean system has nothing to finish", helper.cut_short("ii \ta\nii \tb\n"), [])
+check("odd dpkg output is ignored", helper.cut_short("banana\n\t\n"), [])
+
+# Already handed over, or nothing to hand over to: the work runs here.
+os.environ["GROUND0_DETACHED"] = "1"
+check("no second hand-over once detached", helper.hand_over(["heal"]), False)
+del os.environ["GROUND0_DETACHED"]
+saved_runtime = os.environ.pop("XDG_RUNTIME_DIR", None)
+check("no hand-over without a user session", helper.hand_over(["heal"]), False)
+if saved_runtime is not None:
+    os.environ["XDG_RUNTIME_DIR"] = saved_runtime
+
+# heal(): quiet when all is well, leaves a fresh Store record and a live install alone.
+calls = []
+helper.cut_short = lambda listing=None: []
+helper.package_work_running = lambda: False
+helper.store_work_running = lambda: False
+helper.finish_packages = lambda note=None: calls.append("finish") or True
+for name in ("heal.stamp", "heal.log"):
+    if os.path.exists(os.path.join(cache, name)):
+        os.remove(os.path.join(cache, name))
+check("heal with nothing wrong", helper.heal(), 0)
+check("heal with nothing wrong touches nothing", (calls, os.path.exists(helper.HEAL_STAMP)), ([], False))
+pending = os.path.join(store, "pending-package.json")
+open(pending, "w").write("{}")
+helper.heal()
+check("a Store record seconds old is left alone", calls, [])
+os.utime(pending, (time.time() - 600, time.time() - 600))
+helper.store_work_running = lambda: True
+helper.heal()
+check("nothing is touched while the Store is at work", calls, [])
+helper.store_work_running = lambda: False
+helper.heal()
+check("an old Store record is acted on", (calls, os.path.exists(helper.HEAL_STAMP)), (["finish"], True))
+helper.heal()
+check("not again within two minutes", calls, ["finish"])
+os.remove(pending)
+
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))
     sys.exit(1)
