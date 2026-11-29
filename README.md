@@ -54,12 +54,16 @@ In the Updates list `Enter` updates the selected app and `A` updates all.
 
 ## Install
 
-Download the `.deb` from the releases page and install it on the device:
+Run this on the device itself (its own keyboard, or SSH), with Wi-Fi connected. It downloads the package and installs it:
 
 ```
-sudo apt install ./ground0_<version>_arm64.deb
+cd ~
+wget https://github.com/Irak4t0n/Ground0/releases/download/ground0-v0.2.11/ground0_0.2.11_arm64.deb
+sudo apt install ./ground0_0.2.11_arm64.deb
 ground0 on
 ```
+
+Newer versions are on the [releases page](https://github.com/Irak4t0n/Ground0/releases); change the version number in both lines to match. If you downloaded the `.deb` on another computer, copy it to the device first (SD card or `scp`) and run `sudo apt install` from the folder it is in.
 
 Ground0 takes the stock launcher's place in `APPLaunch.service`. The stock launcher is kept beside it (moved aside with `dpkg-divert`, so it still receives its own package updates).
 
