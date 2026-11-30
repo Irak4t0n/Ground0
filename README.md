@@ -1,5 +1,7 @@
 # Ground0
 
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/Mvbhvd7C9n)
+
 A replacement home screen for the M5Stack **Cardputer Zero**. It runs on the stock launcher's codebase ([CardputerZero/launcher](https://github.com/CardputerZero/launcher), C++ and LVGL 9.5) and swaps the three-icon carousel for a home screen you can drive from the keyboard without scrolling for a minute to find an app.
 
 ![Home screen, list view](ground0/docs/home.png)
@@ -64,6 +66,8 @@ ground0 on
 ```
 
 Newer versions are on the [releases page](https://github.com/Irak4t0n/Ground0/releases); change the version number in both lines to match. If you downloaded the `.deb` on another computer, copy it to the device first (SD card or `scp`) and run `sudo apt install` from the folder it is in.
+
+Stuck on the install, or something not working? Ask in #help-desk on the [Chromeshore Signal Discord](https://discord.gg/Mvbhvd7C9n).
 
 Ground0 takes the stock launcher's place in `APPLaunch.service`. The stock launcher is kept beside it (moved aside with `dpkg-divert`, so it still receives its own package updates).
 
