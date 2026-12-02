@@ -1,0 +1,7 @@
+# Scripts, packaging files and the helper run on the device. Keep their LF
+# endings even when the repository is checked out on Windows (core.autocrlf),
+# or their "#!" lines stop working: build-deb.sh will not run, and the scripts
+# it ships and the package's own install scripts fail on the device.
+*.sh text eol=lf
+*.py text eol=lf
+ground0/packaging/** text eol=lf
