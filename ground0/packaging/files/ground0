@@ -23,8 +23,21 @@ status)
     if [ -e "$OFF" ] || [ -e /etc/ground0/disabled ]; then echo "switched off: the stock launcher runs"
     elif [ -e "$RUN/ground0-fallback" ]; then echo "fell back to the stock launcher after a crash loop ('ground0 on' retries)"
     else echo "switched on"; fi
-    echo "launcher service: $(systemctl --user is-active APPLaunch.service)" ;;
+    echo "launcher service: $(systemctl --user is-active APPLaunch.service)"
+    [ -x /usr/lib/ground0/ground0-console ] && /usr/lib/ground0/ground0-console status ;;
+console)
+    # With no desktop running, the console behind the launcher receives the
+    # keyboard. Ground0 holds it; 'shell' hands it back as a normal login shell.
+    KEEP="$HOME/.config/ground0/console-shell"
+    case "$2" in
+    shell) mkdir -p "$(dirname "$KEEP")" && : > "$KEEP"
+           echo "From the next boot the first console is a normal shell again."
+           echo "With no desktop running, everything typed on the device is also typed into it." ;;
+    hold)  rm -f "$KEEP"; echo "From the next boot the first console is held again." ;;
+    ""|status) /usr/lib/ground0/ground0-console status ;;
+    *) echo "usage: ground0 console [status | hold | shell]"; exit 2 ;;
+    esac ;;
 *)
-    echo "usage: ground0 on | off | status"
+    echo "usage: ground0 on | off | status | console [status | hold | shell]"
     echo "Remove Ground0 completely with: sudo apt remove ground0"; exit 2 ;;
 esac

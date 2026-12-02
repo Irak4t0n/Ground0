@@ -77,8 +77,11 @@ Ground0 takes the stock launcher's place in `APPLaunch.service`. The stock launc
 | `ground0 on` | Run Ground0 |
 | `ground0 status` | Show which one is running |
 | `sudo apt remove ground0` | Remove Ground0 and restore the stock launcher |
+| `ground0 console` | Show whether the console behind the launcher is held (see below) |
 
 If Ground0 crashes five times within a minute, the stock launcher starts instead until the next boot or `ground0 on`.
+
+**The console behind the launcher.** The Cardputer Zero logs its first console (tty1) in by itself, and that login shell sits behind the launcher. With no desktop running at boot (Lean boot), tty1 is the console the keyboard types into, so everything typed in the launcher or in an app was also typed into that shell, and Enter ran it. From 0.2.13 Ground0 holds that console instead: the login session stays, the keyboard input is thrown away. It applies from the first boot after installing. For a shell use SSH or another console (`Ctrl+Alt+F2`). `ground0 console shell` hands tty1 back as a normal shell; `ground0 console hold` holds it again. A console that asks for a password, and a device that boots into the desktop, are left alone.
 
 The package adds a sudo rule file (`/etc/sudoers.d/ground0`) so the switches work without a password. It allows members of the `sudo` group to start and stop `meshzero.service`, to enable and disable `lightdm.service`, and to run Ground0's own Wi-Fi helper (`/usr/lib/ground0/ground0-wifi`) with its fixed commands. Nothing else.
 
