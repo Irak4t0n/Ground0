@@ -127,6 +127,38 @@ os.remove(os.path.join(cache, "registry.json"))
 helper.REGISTRY_URL = "file:///nonexistent/registry.json"
 check("no Store files", sorted(index()), ["Alpha", "Beta", "Tab bed"])
 
+# --- choosing what to update: a "-revN" bump counts ---------------------------
+class FakeUpdate:
+    def __init__(self, uuid, title, package, have, new):
+        self.uuid, self.title, self.package, self.have, self.new = uuid, title, package, have, new
+
+
+class FakeHero:
+    SELF_PACKAGE = "zerohero"
+    Update = FakeUpdate
+
+    @staticmethod
+    def installed_apps():
+        return {"u-kvx": ("kvx", "0.1.0-rev10"), "u-same": ("same", "2.0"), "u-hero": ("zerohero", "1.0.0"),
+                "u-old": ("old", "1.0"), "local-id": ("bypkg", "1.0")}
+
+    @staticmethod
+    def registry_apps():
+        return [{"uuid": "u-kvx", "title": "KVX", "version": "0.1.0-rev11", "download": {"package": "kvx"}},
+                {"uuid": "u-same", "title": "Same", "version": "2.0.0", "download": {"package": "same"}},
+                {"uuid": "u-hero", "title": "0Hero", "version": "1.0.1", "download": {"package": "zerohero"}},
+                {"uuid": "u-old", "title": "Old", "version": "1.1", "download": {"package": "old"}},
+                {"uuid": "u-bypkg", "title": "By package", "version": "1.2", "download": {"package": "bypkg"}},
+                {"title": "No uuid", "version": "9", "download": {"package": "nouuid"}}]
+
+
+picked = helper.wanted_updates(FakeHero, {"u-kvx", "u-same", "u-hero", "u-bypkg"})
+check("a -rev bump is an update, an equal version is not, 0Hero goes last",
+      [u.uuid for u in picked], ["u-bypkg", "u-kvx", "u-hero"])
+check("versions carried through", [(u.have, u.new) for u in picked if u.uuid == "u-kvx"], [("0.1.0-rev10", "0.1.0-rev11")])
+check("only what was asked for", [u.uuid for u in helper.wanted_updates(FakeHero, {"u-old"})], ["u-old"])
+check("nothing asked, nothing chosen", helper.wanted_updates(FakeHero, set()), [])
+
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))
     sys.exit(1)
