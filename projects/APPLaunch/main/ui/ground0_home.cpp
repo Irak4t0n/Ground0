@@ -1287,7 +1287,20 @@ Ground0Home::Action Ground0Home::handle_search_key(const struct key_item &item)
         set_searching(false);
         query_.clear();
         refilter(command < 0 ? chosen : 0);
-        if (command < 0) return Action::Launch;
+        if (command < 0) {
+            // Search covers every app; a tab does not. When the chosen app is not in
+            // the current list, refilter() falls back to that list's first row and the
+            // launcher would start *that* app instead. Show All apps, which holds every
+            // one, so the app that was chosen is the app that runs.
+            if (std::find(visible_.begin(), visible_.end(), chosen) == visible_.end()) {
+                for (std::size_t i = 0; i < tabs_.size(); ++i)
+                    if (tabs_[i].kind == TabKind::All) { tab_index_ = i; break; }
+                tab_restored_ = true;
+                save_settings();
+                refilter(chosen);
+            }
+            return Action::Launch;
+        }
         run_command(command);
         return Action::Handled;
     }
