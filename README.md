@@ -60,8 +60,8 @@ Run this on the device itself (its own keyboard, or SSH), with Wi-Fi connected. 
 
 ```
 cd ~
-wget https://github.com/Irak4t0n/Ground0/releases/download/ground0-v0.2.12/ground0_0.2.12_arm64.deb
-sudo apt install ./ground0_0.2.12_arm64.deb
+wget https://github.com/Irak4t0n/Ground0/releases/download/ground0-v0.2.13/ground0_0.2.13_arm64.deb
+sudo apt install ./ground0_0.2.13_arm64.deb
 ground0 on
 ```
 
@@ -156,7 +156,7 @@ scons -j8
 export CardputerZero=y CONFIG_REPO_AUTOMATION=y
 scons -j8
 # package
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.12
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.13
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```
