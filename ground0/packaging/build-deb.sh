@@ -42,3 +42,6 @@ echo "Installed-Size: $(du -sk "$ROOT/usr" | cut -f1)" >> "$ROOT/DEBIAN/control"
 echo "/etc/sudoers.d/ground0" > "$ROOT/DEBIAN/conffiles"
 for script in preinst postinst prerm postrm; do install -m 0755 "$HERE/debian/$script" "$ROOT/DEBIAN/$script"; done
 dpkg-deb --root-owner-group -Zxz --build "$ROOT" "$OUT/ground0_${VERSION}_arm64.deb"
+# The same package under a name that never changes. A release carries both files, so the
+# install line in the README (releases/latest/download/ground0_arm64.deb) works for every version.
+cp "$OUT/ground0_${VERSION}_arm64.deb" "$OUT/ground0_arm64.deb"

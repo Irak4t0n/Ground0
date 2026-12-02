@@ -60,12 +60,12 @@ Run this on the device itself (its own keyboard, or SSH), with Wi-Fi connected. 
 
 ```
 cd ~
-wget https://github.com/Irak4t0n/Ground0/releases/download/ground0-v0.2.13/ground0_0.2.13_arm64.deb
-sudo apt install ./ground0_0.2.13_arm64.deb
+wget -N https://github.com/Irak4t0n/Ground0/releases/latest/download/ground0_arm64.deb
+sudo apt install ./ground0_arm64.deb
 ground0 on
 ```
 
-Newer versions are on the [releases page](https://github.com/Irak4t0n/Ground0/releases); change the version number in both lines to match. If you downloaded the `.deb` on another computer, copy it to the device first (SD card or `scp`) and run `sudo apt install` from the folder it is in.
+Then reboot once. These lines always fetch the newest release, so run the same lines again to update. Every version, with its notes, is on the [releases page](https://github.com/Irak4t0n/Ground0/releases). If you downloaded the `.deb` on another computer, copy it to the device first (SD card or `scp`) and run `sudo apt install` from the folder it is in.
 
 Stuck on the install, or something not working? Ask in #help-desk on the [Chromeshore Signal Discord](https://discord.gg/Mvbhvd7C9n).
 
