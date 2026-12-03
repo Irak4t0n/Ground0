@@ -127,6 +127,48 @@ os.remove(os.path.join(cache, "registry.json"))
 helper.REGISTRY_URL = "file:///nonexistent/registry.json"
 check("no Store files", sorted(index()), ["Alpha", "Beta", "Tab bed"])
 
+
+# --- an install that was cut short -------------------------------------------
+listing = "ii \tgood\niF \thalf-configured\niU \tunpacked\nrc \tremoved\nii \talso-good\n\n"
+check("half-configured and unpacked packages are found", helper.cut_short(listing), ["half-configured", "unpacked"])
+check("a clean system has nothing to finish", helper.cut_short("ii \ta\nii \tb\n"), [])
+check("odd dpkg output is ignored", helper.cut_short("banana\n\t\n"), [])
+
+# Already handed over, or nothing to hand over to: the work runs here.
+os.environ["GROUND0_DETACHED"] = "1"
+check("no second hand-over once detached", helper.hand_over(["heal"]), False)
+del os.environ["GROUND0_DETACHED"]
+saved_runtime = os.environ.pop("XDG_RUNTIME_DIR", None)
+check("no hand-over without a user session", helper.hand_over(["heal"]), False)
+if saved_runtime is not None:
+    os.environ["XDG_RUNTIME_DIR"] = saved_runtime
+
+# heal(): quiet when all is well, leaves a fresh Store record and a live install alone.
+calls = []
+helper.cut_short = lambda listing=None: []
+helper.package_work_running = lambda: False
+helper.store_work_running = lambda: False
+helper.finish_packages = lambda note=None: calls.append("finish") or True
+for name in ("heal.stamp", "heal.log"):
+    if os.path.exists(os.path.join(cache, name)):
+        os.remove(os.path.join(cache, name))
+check("heal with nothing wrong", helper.heal(), 0)
+check("heal with nothing wrong touches nothing", (calls, os.path.exists(helper.HEAL_STAMP)), ([], False))
+pending = os.path.join(store, "pending-package.json")
+open(pending, "w").write("{}")
+helper.heal()
+check("a Store record seconds old is left alone", calls, [])
+os.utime(pending, (time.time() - 600, time.time() - 600))
+helper.store_work_running = lambda: True
+helper.heal()
+check("nothing is touched while the Store is at work", calls, [])
+helper.store_work_running = lambda: False
+helper.heal()
+check("an old Store record is acted on", (calls, os.path.exists(helper.HEAL_STAMP)), (["finish"], True))
+helper.heal()
+check("not again within two minutes", calls, ["finish"])
+os.remove(pending)
+
 # --- choosing what to update: a "-revN" bump counts ---------------------------
 class FakeUpdate:
     def __init__(self, uuid, title, package, have, new):
@@ -158,6 +200,33 @@ check("a -rev bump is an update, an equal version is not, 0Hero goes last",
 check("versions carried through", [(u.have, u.new) for u in picked if u.uuid == "u-kvx"], [("0.1.0-rev10", "0.1.0-rev11")])
 check("only what was asked for", [u.uuid for u in helper.wanted_updates(FakeHero, {"u-old"})], ["u-old"])
 check("nothing asked, nothing chosen", helper.wanted_updates(FakeHero, set()), [])
+
+# --- what is installed is what dpkg says, not what the Store last wrote down ----
+check("later by dpkg's rules", helper.newer("0.1.0-rev11", "0.1.0-rev10"), True)
+check("earlier", helper.newer("0.1.0-rev10", "0.1.0-rev11"), False)
+check("tilde and dot spellings of one version", helper.newer("0.0.2~dev0", "0.0.2.dev0"), False)
+check("tilde version against an older one", helper.newer("0.0.2~dev0", "0.0.1.dev0"), True)
+check("nothing known is not an update", (helper.newer("1.0", ""), helper.newer("", "1.0")), (False, False))
+check("package name from the record", helper.record_package({"package": "alpha"}), "alpha")
+check("package name from the download's file name",
+      helper.record_package({"deb_path": "/x/abcdef0123456789-doom-zero-dev0_0.0.2.dev0_arm64.deb"}), "doom-zero-dev0")
+check("no package name", helper.record_package({}), "")
+
+alpha = desktop("alpha", Name="Alpha", Exec="/usr/bin/alpha")
+beta = desktop("beta", Name="Beta", Exec="/usr/bin/beta")
+registry({"apps": [{"uuid": "u-alpha", "version": "1.2.0", "download": {"package": "alpha"}},
+                   {"uuid": "u-beta", "version": "3.0", "download": {"package": "beta"}}]})
+# The Store still says 1.1.0 for alpha, but the update did install: dpkg has 1.2.0.
+installed({"u-alpha": {"files": [alpha], "package": "alpha", "version": "1.1.0"},
+           "u-beta": {"files": [beta], "deb_path": "/x/aaaaaaaaaaaa0000-beta_2.0_all.deb", "version": "2.0"}})
+real_dpkg = helper.dpkg_versions
+helper.dpkg_versions = lambda packages: {"alpha": "1.2.0"}
+rows = index()
+check("an update dpkg already has is not offered again", (rows["Alpha"]["have"], rows["Alpha"]["new"]), ("1.2.0", ""))
+check("an app dpkg does not know falls back to the Store's record", (rows["Beta"]["have"], rows["Beta"]["new"]), ("2.0", "3.0"))
+helper.dpkg_versions = lambda packages: {}
+check("without dpkg the Store's record decides", index()["Alpha"]["new"], "1.2.0")
+helper.dpkg_versions = real_dpkg
 
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))

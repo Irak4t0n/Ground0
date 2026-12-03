@@ -141,6 +141,7 @@ An app can say what it needs in its own `.desktop` file, and Ground0 then does t
 - If Ground0 cannot start five times within a minute (for example after a system update removed something it needs), the stock launcher starts in its place until the next boot or `ground0 on`.
 - App icons Ground0 cannot read are shown as the launcher's generic icon.
 - Categories and update marks follow the Store: they refresh when an app is installed, removed or updated, and when you come back from an app.
+- From 0.2.14 the Updates list goes by what is really installed (the system's package database), not by the Store's own note of it, so an app that did update no longer stays in the list. An update runs apart from the home screen, so a package that restarts the home screen while installing no longer cuts its own install short; and an install that was cut short (power lost, for example) is finished the next time Ground0 starts.
 - Commands Ground0 reads from (`systemctl`, `nmcli`) are run in English, so a system set to another language behaves the same.
 
 ## Build
@@ -156,7 +157,7 @@ scons -j8
 export CardputerZero=y CONFIG_REPO_AUTOMATION=y
 scons -j8
 # package
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.13
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.14
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```
