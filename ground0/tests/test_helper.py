@@ -201,6 +201,33 @@ check("versions carried through", [(u.have, u.new) for u in picked if u.uuid == 
 check("only what was asked for", [u.uuid for u in helper.wanted_updates(FakeHero, {"u-old"})], ["u-old"])
 check("nothing asked, nothing chosen", helper.wanted_updates(FakeHero, set()), [])
 
+# --- what is installed is what dpkg says, not what the Store last wrote down ----
+check("later by dpkg's rules", helper.newer("0.1.0-rev11", "0.1.0-rev10"), True)
+check("earlier", helper.newer("0.1.0-rev10", "0.1.0-rev11"), False)
+check("tilde and dot spellings of one version", helper.newer("0.0.2~dev0", "0.0.2.dev0"), False)
+check("tilde version against an older one", helper.newer("0.0.2~dev0", "0.0.1.dev0"), True)
+check("nothing known is not an update", (helper.newer("1.0", ""), helper.newer("", "1.0")), (False, False))
+check("package name from the record", helper.record_package({"package": "alpha"}), "alpha")
+check("package name from the download's file name",
+      helper.record_package({"deb_path": "/x/abcdef0123456789-doom-zero-dev0_0.0.2.dev0_arm64.deb"}), "doom-zero-dev0")
+check("no package name", helper.record_package({}), "")
+
+alpha = desktop("alpha", Name="Alpha", Exec="/usr/bin/alpha")
+beta = desktop("beta", Name="Beta", Exec="/usr/bin/beta")
+registry({"apps": [{"uuid": "u-alpha", "version": "1.2.0", "download": {"package": "alpha"}},
+                   {"uuid": "u-beta", "version": "3.0", "download": {"package": "beta"}}]})
+# The Store still says 1.1.0 for alpha, but the update did install: dpkg has 1.2.0.
+installed({"u-alpha": {"files": [alpha], "package": "alpha", "version": "1.1.0"},
+           "u-beta": {"files": [beta], "deb_path": "/x/aaaaaaaaaaaa0000-beta_2.0_all.deb", "version": "2.0"}})
+real_dpkg = helper.dpkg_versions
+helper.dpkg_versions = lambda packages: {"alpha": "1.2.0"}
+rows = index()
+check("an update dpkg already has is not offered again", (rows["Alpha"]["have"], rows["Alpha"]["new"]), ("1.2.0", ""))
+check("an app dpkg does not know falls back to the Store's record", (rows["Beta"]["have"], rows["Beta"]["new"]), ("2.0", "3.0"))
+helper.dpkg_versions = lambda packages: {}
+check("without dpkg the Store's record decides", index()["Alpha"]["new"], "1.2.0")
+helper.dpkg_versions = real_dpkg
+
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))
     sys.exit(1)

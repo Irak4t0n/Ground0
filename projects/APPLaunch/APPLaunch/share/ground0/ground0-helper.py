@@ -65,6 +65,52 @@ def vtuple(v):
     return tuple(parts)
 
 
+def dpkg_versions(packages):
+    """{package: version} for the packages dpkg has fully installed."""
+    packages = sorted({p for p in packages if p})
+    if not packages:
+        return {}
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}\\n"] + packages,
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in r.stdout.splitlines():
+        name, _, rest = line.partition("\t")
+        version, _, state = rest.partition("\t")
+        if name and version and state.startswith("ii"):
+            found[name] = version
+    return found
+
+
+def newer(new, have):
+    """True when version `new` is later than `have`, by dpkg's own rules ("0.0.2~dev0"
+    and "0.0.2.dev0" are not the same thing to dpkg, and it is dpkg that installs)."""
+    new, have = str(new).strip(), str(have).strip()
+    if not new or not have or new == have:
+        return False
+    if vtuple(new) == vtuple(have):     # one version in two spellings ("2.0" and "2.0.0",
+        return False                    # "0.0.2~dev0" and "0.0.2.dev0"): never an update
+    try:
+        r = subprocess.run(["dpkg", "--compare-versions", new, "gt", have], capture_output=True, timeout=20)
+        if r.returncode in (0, 1) and not r.stderr.strip():
+            return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return vtuple(new) > vtuple(have)
+
+
+def record_package(meta):
+    """The package name in one of the Store's installed-app records."""
+    package = meta.get("package")
+    if isinstance(package, str) and package:
+        return package
+    base = re.sub(r"^[0-9a-f]{12,}-", "", os.path.basename(str(meta.get("deb_path") or "")))
+    match = re.match(r"(.+)_([^_]+)_[^_]+\.deb$", base)
+    return match.group(1) if match else ""
+
+
 def registry(allow_fetch=True):
     """The store catalog: fresh cache, else a download, else a stale cache, else nothing."""
     try:
@@ -130,9 +176,12 @@ def build_index():
         files = meta.get("files")
         for path in files if isinstance(files, list) else []:
             if isinstance(path, str) and path.endswith(".desktop"):
-                package = meta.get("package")
-                store[os.path.realpath(path)] = (str(uuid), package if isinstance(package, str) else "",
-                                                 str(meta.get("version") or ""))
+                store[os.path.realpath(path)] = (str(uuid), record_package(meta), str(meta.get("version") or ""))
+    # What is installed is what dpkg says is installed. The Store's own record can
+    # lag behind (an update that installed but was never written back), and an app
+    # then showed as needing its update for good, however often it was updated.
+    real = dpkg_versions(package for _, package, _ in store.values())
+    store = {path: (uuid, package, real.get(package) or have) for path, (uuid, package, have) in store.items()}
 
     lines = []
     for desk in sorted(glob.glob(os.path.join(APPS_DIR, "*.desktop"))):
@@ -149,7 +198,7 @@ def build_index():
             elif isinstance(categories, list) and categories and isinstance(categories[0], str):
                 category = categories[0]
             latest = str(entry.get("version") or "")
-            if have and latest and vtuple(latest) > vtuple(have):
+            if have and latest and newer(latest, have):
                 new = latest
             if isinstance(entry.get("uuid"), str) and entry["uuid"]:
                 uuid = entry["uuid"]
@@ -312,7 +361,7 @@ def wanted_updates(hero, uuids):
             continue
         if app["uuid"] not in uuids and uuid not in uuids:
             continue
-        if vtuple(app["version"]) > vtuple(have):
+        if newer(app["version"], have):
             found.append(hero.Update(app["uuid"], app.get("title") or package, package, have, app["version"]))
     own = getattr(hero, "SELF_PACKAGE", "")
     found.sort(key=lambda u: (u.package == own, u.title.lower()))   # 0Hero itself last
