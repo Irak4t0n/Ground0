@@ -1,11 +1,28 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Ground0 control: switch between Ground0 and the stock launcher.
+# The launcher belongs to the logged-in user, not to root: "sudo ground0 on" would
+# look at root's (empty) session and change nothing. Run again as the user who
+# typed sudo, or say so.
+if [ "$(id -u)" = 0 ]; then
+    if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != root ] && command -v runuser >/dev/null 2>&1; then
+        uid=$(id -u "$SUDO_USER") || exit 1
+        exec runuser -u "$SUDO_USER" -- env HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)" \
+            XDG_RUNTIME_DIR="/run/user/$uid" "$0" "$@"
+    fi
+    echo "Run this without sudo, as the user the Cardputer logs in as."; exit 1
+fi
 RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUN"
 OFF="$HOME/.config/ground0/disabled"
 
-restart() { systemctl --user daemon-reload; systemctl --user restart APPLaunch.service; }
+restart() {
+    systemctl --user daemon-reload 2>/dev/null
+    if ! systemctl --user restart APPLaunch.service; then
+        echo "The launcher service could not be restarted from here. Reboot, or run this on the device itself (keyboard or SSH as the logged-in user)."
+        exit 1
+    fi
+}
 
 case "$1" in
 on)

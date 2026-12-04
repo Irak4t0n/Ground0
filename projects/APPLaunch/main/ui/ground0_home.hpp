@@ -206,6 +206,7 @@ private:
     std::size_t apps_signature_ = 0;   // which apps were listed at the last set_items()
     lv_timer_t *update_timer_ = nullptr;
     bool updating_ = false;
+    std::string update_last_;      // the last line seen in the update log
     int update_ticks_ = 0;
     std::vector<std::string> favorites_;   // app names
     std::vector<std::string> recents_;     // app names, newest first

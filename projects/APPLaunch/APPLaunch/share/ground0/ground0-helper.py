@@ -23,6 +23,7 @@ their install script; systemd would then kill the install together with the
 launcher and leave the package half set up and the Store locked. In its own
 unit the work carries on whatever happens to the launcher.
 """
+import fcntl
 import glob
 import json
 import os
@@ -37,9 +38,11 @@ CACHE = os.environ.get("GROUND0_CACHE_DIR") or os.path.join(HOME, ".cache", "gro
 INDEX = os.path.join(CACHE, "index.tsv")
 REGISTRY_CACHE = os.path.join(CACHE, "registry.json")
 LOG = os.path.join(CACHE, "update.log")
+LOCK = os.path.join(CACHE, "update.lock")
 HEAL_LOG = os.path.join(CACHE, "heal.log")
 HEAL_STAMP = os.path.join(CACHE, "heal.stamp")
 HEAL_EVERY = 120      # seconds; a healed package may restart the launcher, which asks again
+HEAL_TRIES = 3        # a package that still will not finish after this many starts is left alone
 STORE_STATE = os.environ.get("GROUND0_STORE_STATE") or os.path.join(HOME, ".local", "share", "cardputerzero-appstore")
 APPS_DIR = os.environ.get("GROUND0_APPS_DIR", "/usr/share/APPLaunch/applications")
 REGISTRY_URL = "https://cardputerzero.github.io/generated/registry.json"
@@ -140,12 +143,24 @@ def registry(allow_fetch=True):
 
 
 def desktop_fields(path):
+    """Name, Exec and Categories of a launcher entry, read the way the launcher reads
+    it: only the [Desktop Entry] group, blanks around the "=" ignored, and the last
+    of a repeated key wins. The index is matched to the launcher's apps by Exec, so
+    the two have to agree on what that line says."""
     fields = {}
+    inside = False
     try:
         for line in open(path, errors="replace"):
+            line = line.rstrip("\n").rstrip("\r")
+            if not line or line[0] in "#;":
+                continue
+            if line[0] == "[":
+                inside = line == "[Desktop Entry]"
+                continue
             key, sep, value = line.partition("=")
-            if sep and key in ("Name", "Exec", "Categories") and key not in fields:
-                fields[key] = value.strip()
+            key = key.strip(" \t")
+            if inside and sep and key in ("Name", "Exec", "Categories"):
+                fields[key] = value.strip(" \t")
     except OSError:
         pass
     return fields
@@ -323,10 +338,28 @@ def heal():
         pending = time.time() - os.path.getmtime(os.path.join(STORE_STATE, "pending-package.json")) > 60
     except OSError:
         pending = False
-    if not cut_short() and not pending:
+    broken = cut_short()
+    if not broken and not pending:
         return 0
-    open(HEAL_STAMP, "w").close()
-    finish_packages(note)
+    # A package whose own install script fails can never be finished from here.
+    # The stamp remembers which packages were tried and how often; once the same
+    # ones have failed HEAL_TRIES times they are left for their owner to sort out.
+    names = " ".join(sorted(broken))
+    try:
+        before, _, count = open(HEAL_STAMP).read().strip().rpartition("\t")
+        tries = int(count) if before == names else 0
+    except (OSError, ValueError):
+        tries = 0
+    if broken and tries >= HEAL_TRIES:
+        if not pending:
+            return 0
+    else:
+        with open(HEAL_STAMP, "w") as out:
+            out.write("%s\t%d\n" % (names, tries + 1 if broken else 0))
+        if finish_packages(note):
+            open(HEAL_STAMP, "w").close()
+        elif tries + 1 >= HEAL_TRIES:
+            note("giving up on these until something changes")
     if pending and os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
         sys.path.insert(0, ZEROHERO_DIR)
         try:
@@ -354,12 +387,20 @@ def wanted_updates(hero, uuids):
     apps = hero.registry_apps()
     by_uuid = {a["uuid"]: a for a in apps if a.get("uuid")}
     by_package = {(a.get("download") or {}).get("package"): a for a in apps}
+    # The ids asked for come from this helper's own copy of the catalog. The Store
+    # may be reading a different server whose ids are not the same, so an app is
+    # also recognised by its package name.
+    packages = set()
+    for a in registry(allow_fetch=False):
+        download = a.get("download")
+        if a.get("uuid") in uuids and isinstance(download, dict) and download.get("package"):
+            packages.add(download["package"])
     found = []
     for uuid, (package, have) in installed.items():
         app = by_uuid.get(uuid) or by_package.get(package)
         if not app or not app.get("uuid") or not app.get("version"):
             continue
-        if app["uuid"] not in uuids and uuid not in uuids:
+        if app["uuid"] not in uuids and uuid not in uuids and package not in packages:
             continue
         if newer(app["version"], have):
             found.append(hero.Update(app["uuid"], app.get("title") or package, package, have, app["version"]))
@@ -368,9 +409,29 @@ def wanted_updates(hero, uuids):
     return found
 
 
+def update_lock():
+    """The lock an update holds while it runs, or None when another update has it."""
+    os.makedirs(CACHE, exist_ok=True)
+    handle = open(LOCK, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
 def apply_updates(uuids):
     os.makedirs(CACHE, exist_ok=True)
-    open(LOG, "w").close()
+    # One update at a time. A second one (asked for after Esc, or by a launcher that
+    # restarted while the first was still running) leaves the log alone: the screen
+    # then simply follows the update that is already under way.
+    lock = update_lock()
+    if lock is None:
+        log("STATUS an update is already running")
+        return 0
+    with open(LOG, "w") as out:
+        out.write("STATUS getting ready\n")    # at once: the screen waits for a first line
     if not os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
         log("RESULT failed 0Hero is not installed")
         return 4
@@ -404,7 +465,16 @@ def apply_updates(uuids):
             elif u.status == "failed":
                 log("STATUS %d/%d %s FAILED: %s" % (position, total, u.title, u.error))
 
-        failed = hero.run_updates(wanted, show)
+        failed = list(hero.run_updates(wanted, show))
+        # "Updated" has to mean updated: an install that reported success but left
+        # the old version in place is a failure, and is said to be one.
+        real = dpkg_versions(u.package for u in wanted)
+        for u in wanted:
+            now = real.get(u.package)
+            if u not in failed and now and newer(u.new, now):
+                u.error = "reported done, but version %s is still installed" % now
+                failed.append(u)
+                log("STATUS %d/%d %s FAILED: %s" % (wanted.index(u) + 1, total, u.title, u.error))
     except Exception as error:   # never leave the launcher waiting on a missing RESULT line
         log("RESULT failed %s" % str(error)[:120])
         return 2
@@ -428,6 +498,14 @@ def main(argv):
             return 1
         return 0
     if len(argv) >= 2 and argv[0] == "apply":
+        if os.environ.get("GROUND0_DETACHED") != "1":
+            lock = update_lock()
+            if lock is None:                # an update is already running: follow that one
+                log("STATUS an update is already running")
+                return 0
+            with open(LOG, "w") as out:     # written before the hand-over, which can take a
+                out.write("STATUS starting\n")    # while on a busy device
+            lock.close()
         if hand_over(argv):
             return 0
         return apply_updates(set(argv[1:]))

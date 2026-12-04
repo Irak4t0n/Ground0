@@ -60,8 +60,14 @@ std::string font_path(const char *file)
     }
     const std::string name = file ? file : "";
     if (name.rfind("ground0/", 0) == 0) {
-        if (const char *override_dir = std::getenv("GROUND0_FONT_DIR")) {
-            const std::string candidate = std::string(override_dir) + "/" + name.substr(8);
+        // The package keeps them in /usr/share/ground0/fonts and says so through the
+        // service; that folder is also tried when the launcher was started some
+        // other way and the variable is not set.
+        const char *override_dir = std::getenv("GROUND0_FONT_DIR");
+        const char *const dirs[] = {override_dir, "/usr/share/ground0/fonts"};
+        for (const char *dir : dirs) {
+            if (!dir || !*dir) continue;
+            const std::string candidate = std::string(dir) + "/" + name.substr(8);
             if (access(candidate.c_str(), R_OK) == 0) return candidate;
         }
     }
@@ -342,7 +348,12 @@ std::string cache_path(const char *file)
 
 std::string helper_path()
 {
-    if (const char *path = std::getenv("GROUND0_HELPER")) return path;
+    if (const char *path = std::getenv("GROUND0_HELPER"))
+        if (*path) return path;
+    // Where the package puts it: used when the launcher was not started through
+    // its service (the variable above is set there).
+    const char *packaged = "/usr/share/ground0/ground0-helper.py";
+    if (access(packaged, R_OK) == 0) return packaged;
     return "/usr/share/APPLaunch/share/ground0/ground0-helper.py";
 }
 
@@ -1502,6 +1513,7 @@ void Ground0Home::start_update(const std::vector<std::string> &uuids)
     ground0::run_background(argv.data());
     updating_ = true;
     update_ticks_ = 0;
+    update_last_.clear();
     launcher_toast().show_persistent("Updating...");
     if (!update_timer_) update_timer_ = lv_timer_create(on_update_timer, 800, this);
 }
@@ -1525,13 +1537,19 @@ void Ground0Home::on_update_timer(lv_timer_t *timer) noexcept
         while (std::getline(in, line))
             if (!line.empty()) last = line;
         const auto rest = [&last](std::size_t from) { return last.size() > from ? last.substr(from) : std::string(); };
+        // The time limit is on silence, not on the whole run: many apps in one go
+        // can take longer than twenty minutes and are still doing fine.
+        if (last != self->update_last_) {
+            self->update_last_ = last;
+            self->update_ticks_ = 0;
+        }
         if (last.rfind("RESULT ok", 0) == 0) {
             self->finish_update("Updated: " + rest(10));
         } else if (last.rfind("RESULT failed", 0) == 0) {
             self->finish_update("Update failed: " + rest(14));
-        } else if (++self->update_ticks_ > 1500) {   // 20 minutes without a result
+        } else if (++self->update_ticks_ > 1500) {   // 20 minutes without a new line
             self->finish_update("Update did not finish");
-        } else if (last.empty() && self->update_ticks_ > 25) {   // 20 s and the updater has written nothing
+        } else if (last.empty() && self->update_ticks_ > 75) {   // a minute and the updater has written nothing
             self->finish_update("The updater did not start");
         } else if (last.rfind("STATUS ", 0) == 0) {
             launcher_toast().show_persistent(last.substr(7).c_str());

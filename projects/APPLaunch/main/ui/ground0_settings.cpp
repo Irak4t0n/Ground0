@@ -11,8 +11,11 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
-#include <sys/stat.h>
 #include <utility>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace ground0 {
 namespace settings {
@@ -184,6 +187,13 @@ bool save()
             std::remove(temporary.c_str());
             return false;
         }
+    }
+    // On the card before it takes the old file's place: power is often cut on
+    // this device, and favourites must not come back empty after that.
+    const int written = open(temporary.c_str(), O_RDONLY | O_CLOEXEC);
+    if (written >= 0) {
+        fsync(written);
+        close(written);
     }
     if (std::rename(temporary.c_str(), file.c_str()) != 0) {
         std::remove(temporary.c_str());

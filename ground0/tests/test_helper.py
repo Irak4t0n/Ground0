@@ -169,6 +169,48 @@ helper.heal()
 check("not again within two minutes", calls, ["finish"])
 os.remove(pending)
 
+# A package that cannot be finished is tried at three starts, then left alone
+# until the set of unfinished packages changes.
+def aged_heal():
+    if os.path.exists(helper.HEAL_STAMP):
+        os.utime(helper.HEAL_STAMP, (time.time() - 600, time.time() - 600))
+    return helper.heal()
+
+
+del calls[:]
+os.remove(helper.HEAL_STAMP)
+helper.cut_short = lambda listing=None: ["stuck"]
+helper.finish_packages = lambda note=None: calls.append("finish") and False
+for _ in range(5):
+    aged_heal()
+check("a package that will not finish is tried three times, not at every start", calls, ["finish"] * 3)
+helper.cut_short = lambda listing=None: ["other", "stuck"]
+aged_heal()
+check("a different set of unfinished packages is tried again", calls, ["finish"] * 4)
+helper.finish_packages = lambda note=None: calls.append("finish") or True
+helper.cut_short = lambda listing=None: ["stuck"]
+aged_heal()
+check("finishing clears the count", open(helper.HEAL_STAMP).read(), "")
+helper.cut_short = lambda listing=None: []
+os.remove(helper.HEAL_STAMP)
+
+# --- one update at a time, and the screen is told something at once -----------
+first = helper.update_lock()
+check("the first update gets the lock", first is not None, True)
+check("a second update does not", helper.update_lock(), None)
+open(helper.LOG, "w").close()
+check("a second update steps aside", helper.apply_updates({"u-any"}), 0)
+check("and says why without wiping the log", open(helper.LOG).read(), "STATUS an update is already running\n")
+check("also when asked from the launcher", helper.main(["apply", "u-any"]), 0)
+first.close()
+os.environ["GROUND0_DETACHED"] = "1"       # as inside the unit: no hand-over, no 0Hero here
+check("without 0Hero the update says so", helper.main(["apply", "u-any"]), 4)
+lines = open(helper.LOG).read().splitlines()
+check("the log starts with a line at once and ends with a result",
+      (lines[0], lines[-1]), ("STATUS getting ready", "RESULT failed 0Hero is not installed"))
+del os.environ["GROUND0_DETACHED"]
+check("the lock is free again afterwards", helper.update_lock() is not None, True)
+
 # --- choosing what to update: a "-revN" bump counts ---------------------------
 class FakeUpdate:
     def __init__(self, uuid, title, package, have, new):
@@ -201,6 +243,25 @@ check("versions carried through", [(u.have, u.new) for u in picked if u.uuid == 
 check("only what was asked for", [u.uuid for u in helper.wanted_updates(FakeHero, {"u-old"})], ["u-old"])
 check("nothing asked, nothing chosen", helper.wanted_updates(FakeHero, set()), [])
 
+
+# The Store can be reading a server whose ids differ from the catalog this helper
+# built its list from: the app is then recognised by its package name.
+class OtherServerHero(FakeHero):
+    @staticmethod
+    def installed_apps():
+        return {"store-id": ("pkgx", "1.0"), "store-y": ("pkgy", "1.0")}
+
+    @staticmethod
+    def registry_apps():
+        return [{"uuid": "server-id", "title": "X", "version": "2.0", "download": {"package": "pkgx"}},
+                {"uuid": "server-y", "title": "Y", "version": "2.0", "download": {"package": "pkgy"}}]
+
+
+registry({"apps": [{"uuid": "our-id", "version": "2.0", "download": {"package": "pkgx"}},
+                   {"uuid": "our-y", "version": "2.0", "download": {"package": "pkgy"}}]})
+check("an app is found by package when the ids differ, and only the one asked for",
+      [u.uuid for u in helper.wanted_updates(OtherServerHero, {"our-id"})], ["server-id"])
+
 # --- what is installed is what dpkg says, not what the Store last wrote down ----
 check("later by dpkg's rules", helper.newer("0.1.0-rev11", "0.1.0-rev10"), True)
 check("earlier", helper.newer("0.1.0-rev10", "0.1.0-rev11"), False)
@@ -227,6 +288,62 @@ check("an app dpkg does not know falls back to the Store's record", (rows["Beta"
 helper.dpkg_versions = lambda packages: {}
 check("without dpkg the Store's record decides", index()["Alpha"]["new"], "1.2.0")
 helper.dpkg_versions = real_dpkg
+
+# --- a whole update, with a stand-in for 0Hero's engine ------------------------
+hero_dir = os.path.join(work, "zerohero")
+os.makedirs(hero_dir)
+with open(os.path.join(hero_dir, "zerohero_core.py"), "w") as out:
+    out.write('''
+SELF_PACKAGE = "zerohero"
+class Update:
+    def __init__(self, uuid, title, package, have, new):
+        self.uuid, self.title, self.package, self.have, self.new = uuid, title, package, have, new
+        self.status, self.error = "", ""
+def store_busy(): return False
+def repair_pending(): return True
+def can_sudo(): return True
+def installed_apps(): return {"u-good": ("good", "1.0"), "u-fake": ("fake", "1.0"), "u-bad": ("bad", "1.0")}
+def registry_apps():
+    return [{"uuid": "u-good", "title": "Good", "version": "2.0", "download": {"package": "good"}},
+            {"uuid": "u-fake", "title": "Fake", "version": "2.0", "download": {"package": "fake"}},
+            {"uuid": "u-bad", "title": "Bad", "version": "2.0", "download": {"package": "bad"}}]
+def run_updates(ups, on_change):
+    failed = []
+    for u in ups:
+        u.status = "working"; on_change(u)
+        u.status, u.error = ("failed", "no space") if u.package == "bad" else ("done", "")
+        on_change(u)
+        if u.error: failed.append(u)
+    return failed
+''')
+helper.ZEROHERO_DIR = hero_dir
+helper.package_work_running = lambda: False
+helper.cut_short = lambda listing=None: []
+real_finish = helper.finish_packages
+helper.finish_packages = lambda note=None: True
+os.environ["GROUND0_DETACHED"] = "1"
+helper.dpkg_versions = lambda packages: {"good": "2.0", "fake": "1.0", "bad": "1.0"}   # "fake" did not really install
+check("an update with one real success, one false success and one failure", helper.apply_updates({"u-good", "u-fake", "u-bad"}), 1)
+lines = open(helper.LOG).read().splitlines()
+check("the false success is reported as a failure",
+      [l for l in lines if l.startswith("STATUS") and "Fake" in l][-1], "STATUS 2/3 Fake FAILED: reported done, but version 1.0 is still installed")
+check("the result names both", lines[-1], "RESULT failed 2 of 3 failed: Bad, Fake")
+helper.dpkg_versions = lambda packages: {"good": "2.0"}
+check("a clean update reports ok", (helper.apply_updates({"u-good"}), open(helper.LOG).read().splitlines()[-1]), (0, "RESULT ok 1 updated"))
+del os.environ["GROUND0_DETACHED"]
+helper.dpkg_versions = real_dpkg
+helper.finish_packages = real_finish
+
+# --- a launcher entry is read the way the launcher reads it --------------------
+odd = os.path.join(apps, "odd.desktop")
+with open(odd, "w") as out:
+    out.write("[Desktop Action other]\nExec=/bin/wrong\nName=Wrong\n"
+              "[Desktop Entry]\r\n# note\nName = Odd One \r\nExec\t=  /usr/bin/odd --go  \nExec=/usr/bin/odd --last\n"
+              "[Another Group]\nExec=/bin/also-wrong\n")
+check("only [Desktop Entry] counts, blanks around = are ignored, the last of a repeated key wins",
+      helper.desktop_fields(odd), {"Name": "Odd One", "Exec": "/usr/bin/odd --last"})
+check("and such an entry is in the index under the launcher's Exec", index()["Odd One"]["exec"], "/usr/bin/odd --last")
+os.remove(odd)
 
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))
