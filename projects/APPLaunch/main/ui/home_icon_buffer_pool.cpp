@@ -17,6 +17,10 @@
 
 namespace {
 
+// The most pixels a picture may have and still be opened as an icon. The
+// largest app icons seen so far are 512 x 512.
+constexpr uint32_t kMaxSourcePixels = 1024 * 1024;
+
 uint8_t rounded_byte(float value)
 {
     return static_cast<uint8_t>(std::clamp(value + 0.5f, 0.0f, 255.0f));
@@ -133,6 +137,15 @@ void HomeIconBufferPool::swap(HomeIconBufferPool &other) noexcept
 HomeIconBufferPool::DrawBufferPtr
 HomeIconBufferPool::decode_and_prepare(const std::string &path, uint32_t size)
 {
+    // Opening a picture unpacks all of it into memory, so one far larger than
+    // any icon is turned away on its header alone: a 6000 x 6000 PNG can be a
+    // 150 KB file, unpacks to 144 MB of pixels and takes about twice that to
+    // open, on a device with 352 MB.
+    lv_image_header_t header{};
+    if (lv_image_decoder_get_info(path.c_str(), &header) != LV_RESULT_OK ||
+        static_cast<uint32_t>(header.w) * header.h > kMaxSourcePixels)
+        return {};
+
     lv_image_decoder_dsc_t decoder{};
     lv_image_decoder_args_t args{};
     args.no_cache = true;

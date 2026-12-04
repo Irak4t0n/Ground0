@@ -13,12 +13,19 @@ if [ -e /etc/ground0/disabled ] || [ -e "$HOME/.config/ground0/disabled" ] || [ 
     exec "$STOCK"
 fi
 
-# Five starts inside a minute is a crash loop: use the stock launcher until the
-# next boot, or until "ground0 on".
+# A crash loop is five starts in a row, each within twenty seconds of the one
+# before: the launcher never lived long enough to be used. Then the stock
+# launcher takes over until the next boot, or until "ground0 on". Restarts that
+# are further apart (updates that restart the home screen, "ground0 on") never
+# add up, however many there are.
 now=$(date +%s)
-recent=$( { cat "$RUN/ground0-starts" 2>/dev/null; echo "$now"; } | awk -v now="$now" 'now - $1 < 60' )
-printf '%s\n' "$recent" > "$RUN/ground0-starts"
-if [ "$(printf '%s\n' "$recent" | wc -l)" -ge 5 ]; then
+last=0; count=0
+[ -r "$RUN/ground0-starts" ] && read -r last count < "$RUN/ground0-starts"
+case "$last" in ''|*[!0-9]*) last=0 ;; esac
+case "$count" in ''|*[!0-9]*) count=0 ;; esac
+if [ $((now - last)) -lt 20 ]; then count=$((count + 1)); else count=1; fi
+printf '%s %s\n' "$now" "$count" > "$RUN/ground0-starts"
+if [ "$count" -ge 5 ]; then
     echo "ground0: crash loop, falling back to the stock launcher" >&2
     : > "$RUN/ground0-fallback"
     exec "$STOCK"

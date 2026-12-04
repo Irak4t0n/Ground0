@@ -466,7 +466,6 @@ private:
     std::vector<std::string> names_{"Ding2.wav", "key_back.wav", "key_back.wav"};
     std::atomic<bool> enabled_{true};
     bool stopping_ = false;
-    std::thread worker_;
 
     std::vector<CachedSound> cache_;
     ma_context context_{};
@@ -476,6 +475,13 @@ private:
     bool context_initialized_ = false;
     bool engine_initialized_ = false;
     std::chrono::steady_clock::time_point engine_warmup_deadline_{};
+
+    // Last on purpose. Members are set up in the order they are written here, and
+    // the constructor starts this thread as it sets it up. Written any earlier,
+    // the thread would already be using cache_, sounds_ and the rest while the
+    // constructor was still initialising them underneath it: a launcher that
+    // died now and then right after starting.
+    std::thread worker_;
 };
 
 Cp0SystemSoundPlayer::Cp0SystemSoundPlayer()

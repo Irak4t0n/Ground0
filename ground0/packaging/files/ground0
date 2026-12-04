@@ -41,7 +41,11 @@ status)
     elif [ -e "$RUN/ground0-fallback" ]; then echo "fell back to the stock launcher after a crash loop ('ground0 on' retries)"
     else echo "switched on"; fi
     echo "launcher service: $(systemctl --user is-active APPLaunch.service)"
-    [ -x /usr/lib/ground0/ground0-console ] && /usr/lib/ground0/ground0-console status ;;
+    [ -x /usr/lib/ground0/ground0-console ] && /usr/lib/ground0/ground0-console status
+    crashes=$(grep -c '^--- ' "$HOME/.cache/ground0/crash.log" 2>/dev/null)
+    if [ "${crashes:-0}" -gt 0 ]; then
+        echo "crashes on record: $crashes, in ~/.cache/ground0/crash.log (worth attaching to a bug report)"
+    fi ;;
 console)
     # With no desktop running, the console behind the launcher receives the
     # keyboard. Ground0 holds it; 'shell' hands it back as a normal login shell.

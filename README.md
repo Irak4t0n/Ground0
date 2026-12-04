@@ -138,7 +138,12 @@ An app can say what it needs in its own `.desktop` file, and Ground0 then does t
 ### Living beside the stock launcher
 
 - The stock launcher package (`applaunch`) stays installed and keeps updating. Its program is kept as `M5CardputerZero-APPLaunch.stock`; an update to it lands there and does not replace Ground0.
-- If Ground0 cannot start five times within a minute (for example after a system update removed something it needs), the stock launcher starts in its place until the next boot or `ground0 on`.
+- If Ground0 dies right after starting five times in a row (for example after a system update removed something it needs), the stock launcher starts in its place until the next boot or `ground0 on`. Restarts that are further apart, such as updates that restart the home screen, do not count.
+- If Ground0 ever crashes, it notes where in `~/.cache/ground0/crash.log` before the system restarts it. `ground0 status` says when there is something in that file; attach it to a bug report.
+- From 0.2.16 the home screen no longer dies now and then two seconds after it starts. The cause was in the launcher code Ground0 is built on: the start-up sound reported back to the screen from another thread without taking the screen's lock (`projects/APPLaunch/main/lvgl/lv_async.c` has the details and the fix).
+- 0.2.16 also fixes a second, rarer way to die at start, from the same underlying code: the thread that loads the system sounds was started before the sound player had finished setting itself up (`ext_components/cp0_lvgl/src/cp0/cp0_audio_system_sound_player.cpp`).
+- From 0.2.16 an app whose icon is a very large picture gets the generic icon instead of stalling the home screen: a 6000 x 6000 PNG can be a 150 KB file, yet it unpacks to 144 MB of pixels and opening it takes about twice that. Pictures up to about 1024 x 1024 are shown as before.
+- From 0.2.16 a failed internal check in the screen library ends the launcher, so it is started again within seconds and `~/.cache/ground0/crash.log` says where. Before, the screen froze until the power was cut (`projects/APPLaunch/main/lvgl/ground0_lv_assert.h`).
 - App icons Ground0 cannot read are shown as the launcher's generic icon.
 - Categories and update marks follow the Store: they refresh when an app is installed, removed or updated, and when you come back from an app.
 - From 0.2.14 the Updates list goes by what is really installed (the system's package database), not by the Store's own note of it, so an app that did update no longer stays in the list. An update runs apart from the home screen, so a package that restarts the home screen while installing no longer cuts its own install short; and an install that was cut short (power lost, for example) is finished the next time Ground0 starts.
@@ -158,7 +163,7 @@ scons -j8
 export CardputerZero=y CONFIG_REPO_AUTOMATION=y
 scons -j8
 # package
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.15
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.16
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```
