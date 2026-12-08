@@ -14,12 +14,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HELPER = os.path.join(HERE, "..", "..", "projects", "APPLaunch", "APPLaunch", "share", "ground0", "ground0-helper.py")
 work = tempfile.mkdtemp(prefix="g0-helper-")
 apps, cache, store = (os.path.join(work, d) for d in ("apps", "cache", "store"))
-for d in (apps, cache, store):
+store_cache = os.path.join(work, "xdg", "cardputerzero-appstore")
+for d in (apps, cache, store, store_cache):
     os.makedirs(d)
-os.environ.update(GROUND0_APPS_DIR=apps, GROUND0_CACHE_DIR=cache, GROUND0_STORE_STATE=store)
+os.environ.update(GROUND0_APPS_DIR=apps, GROUND0_CACHE_DIR=cache, GROUND0_STORE_STATE=store,
+                  XDG_CACHE_HOME=os.path.join(work, "xdg"), GROUND0_STORE_BIN=os.path.join(work, "store-program"))
 spec = importlib.util.spec_from_file_location("ground0_helper", HELPER)
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
+
+helper.store_work_running = lambda: False     # whatever else runs on this machine is not the Store
+real_owners_function = helper.dpkg_owners
+helper.dpkg_owners = lambda paths: {}         # and its dpkg knows nothing of these made-up entries
 
 checks = fails = 0
 
@@ -47,6 +53,37 @@ def registry(data):
 def installed(data):
     with open(os.path.join(store, "installed.json"), "w") as out:
         out.write(data if isinstance(data, str) else json.dumps(data))
+
+
+def store_catalog(apps, age=0):
+    """What the Store has cached as its catalog (None: nothing), refreshed `age` seconds ago."""
+    path = os.path.join(store_cache, "registry-default.json")
+    if apps is None:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    with open(path, "w") as out:
+        json.dump({"full": {"apps": apps}}, out)
+    os.utime(path, (time.time() - age,) * 2)
+
+
+def store_program(apps):
+    """The Store's own program: asked to refresh, it fetches `apps` (None: it fails)."""
+    program = os.environ["GROUND0_STORE_BIN"]
+    server = os.path.join(work, "server.json")
+    with open(server, "w") as out:
+        json.dump({"full": {"apps": apps}}, out)
+    with open(program, "w") as out:
+        out.write("#!/bin/sh\necho x >> %s\n" % os.path.join(work, "refreshes"))
+        out.write("exit 1\n" if apps is None else "cp %s %s\n" % (server, os.path.join(store_cache, "registry-default.json")))
+    os.chmod(program, 0o755)
+
+
+def refreshes():
+    try:
+        return len(open(os.path.join(work, "refreshes")).read().split())
+    except OSError:
+        return 0
 
 
 def index():
@@ -222,11 +259,6 @@ class FakeHero:
     Update = FakeUpdate
 
     @staticmethod
-    def installed_apps():
-        return {"u-kvx": ("kvx", "0.1.0-rev10"), "u-same": ("same", "2.0"), "u-hero": ("zerohero", "1.0.0"),
-                "u-old": ("old", "1.0"), "local-id": ("bypkg", "1.0")}
-
-    @staticmethod
     def registry_apps():
         return [{"uuid": "u-kvx", "title": "KVX", "version": "0.1.0-rev11", "download": {"package": "kvx"}},
                 {"uuid": "u-same", "title": "Same", "version": "2.0.0", "download": {"package": "same"}},
@@ -236,6 +268,17 @@ class FakeHero:
                 {"title": "No uuid", "version": "9", "download": {"package": "nouuid"}}]
 
 
+def have(**records):
+    """Store records, one launcher entry each: store_id=(package, version)."""
+    installed({uuid.replace("_", "-"): {"files": [desktop(package, Name=package, Exec="/usr/bin/" + package)],
+                                        "package": package, "version": version}
+               for uuid, (package, version) in records.items()})
+
+
+have(u_kvx=("kvx", "0.1.0-rev10"), u_same=("same", "2.0"), u_hero=("zerohero", "1.0.0"),
+     u_old=("old", "1.0"), local_id=("bypkg", "1.0"))
+real_versions = helper.dpkg_versions
+helper.dpkg_versions = lambda packages: {}      # the records decide here; dpkg has its own tests below
 picked = helper.wanted_updates(FakeHero, {"u-kvx", "u-same", "u-hero", "u-bypkg"})
 check("a -rev bump is an update, an equal version is not, 0Hero goes last",
       [u.uuid for u in picked], ["u-bypkg", "u-kvx", "u-hero"])
@@ -248,10 +291,6 @@ check("nothing asked, nothing chosen", helper.wanted_updates(FakeHero, set()), [
 # built its list from: the app is then recognised by its package name.
 class OtherServerHero(FakeHero):
     @staticmethod
-    def installed_apps():
-        return {"store-id": ("pkgx", "1.0"), "store-y": ("pkgy", "1.0")}
-
-    @staticmethod
     def registry_apps():
         return [{"uuid": "server-id", "title": "X", "version": "2.0", "download": {"package": "pkgx"}},
                 {"uuid": "server-y", "title": "Y", "version": "2.0", "download": {"package": "pkgy"}}]
@@ -259,8 +298,13 @@ class OtherServerHero(FakeHero):
 
 registry({"apps": [{"uuid": "our-id", "version": "2.0", "download": {"package": "pkgx"}},
                    {"uuid": "our-y", "version": "2.0", "download": {"package": "pkgy"}}]})
+have(store_id=("pkgx", "1.0"), store_y=("pkgy", "1.0"))
 check("an app is found by package when the ids differ, and only the one asked for",
       [u.uuid for u in helper.wanted_updates(OtherServerHero, {"our-id"})], ["server-id"])
+helper.dpkg_versions = real_versions
+for name in ("kvx", "same", "zerohero", "old", "bypkg", "pkgx", "pkgy"):
+    os.remove(os.path.join(apps, name + ".desktop"))
+installed({})
 
 # --- what is installed is what dpkg says, not what the Store last wrote down ----
 check("later by dpkg's rules", helper.newer("0.1.0-rev11", "0.1.0-rev10"), True)
@@ -302,16 +346,17 @@ class Update:
 def store_busy(): return False
 def repair_pending(): return True
 def can_sudo(): return True
-def installed_apps(): return {"u-good": ("good", "1.0"), "u-fake": ("fake", "1.0"), "u-bad": ("bad", "1.0")}
 def registry_apps():
     return [{"uuid": "u-good", "title": "Good", "version": "2.0", "download": {"package": "good"}},
             {"uuid": "u-fake", "title": "Fake", "version": "2.0", "download": {"package": "fake"}},
             {"uuid": "u-bad", "title": "Bad", "version": "2.0", "download": {"package": "bad"}}]
+INSTALLED = {"good": "1.0", "fake": "1.0", "bad": "1.0"}      # what dpkg has
 def run_updates(ups, on_change):
     failed = []
     for u in ups:
         u.status = "working"; on_change(u)
         u.status, u.error = ("failed", "no space") if u.package == "bad" else ("done", "")
+        if u.package == "good": INSTALLED["good"] = u.new       # "fake" says done and installs nothing
         on_change(u)
         if u.error: failed.append(u)
     return failed
@@ -322,17 +367,137 @@ helper.cut_short = lambda listing=None: []
 real_finish = helper.finish_packages
 helper.finish_packages = lambda note=None: True
 os.environ["GROUND0_DETACHED"] = "1"
-helper.dpkg_versions = lambda packages: {"good": "2.0", "fake": "1.0", "bad": "1.0"}   # "fake" did not really install
+have(u_good=("good", "1.0"), u_fake=("fake", "1.0"), u_bad=("bad", "1.0"))
+sys.path.insert(0, hero_dir)
+import zerohero_core as stand_in
+helper.dpkg_versions = lambda packages: dict(stand_in.INSTALLED)
 check("an update with one real success, one false success and one failure", helper.apply_updates({"u-good", "u-fake", "u-bad"}), 1)
 lines = open(helper.LOG).read().splitlines()
 check("the false success is reported as a failure",
       [l for l in lines if l.startswith("STATUS") and "Fake" in l][-1], "STATUS 2/3 Fake FAILED: reported done, but version 1.0 is still installed")
 check("the result names both", lines[-1], "RESULT failed 2 of 3 failed: Bad, Fake")
-helper.dpkg_versions = lambda packages: {"good": "2.0"}
+stand_in.INSTALLED["good"] = "1.0"
 check("a clean update reports ok", (helper.apply_updates({"u-good"}), open(helper.LOG).read().splitlines()[-1]), (0, "RESULT ok 1 updated"))
 del os.environ["GROUND0_DETACHED"]
 helper.dpkg_versions = real_dpkg
 helper.finish_packages = real_finish
+
+# --- the list and the updater decide from the same facts -----------------------
+# An app stayed in the Updates list for good when the list offered an update that
+# the updater then found nothing to do about. Both now read the Store's records
+# and dpkg the same way, and both go by the Store's own catalog.
+def catalog(alpha_version):
+    return [{"uuid": "u-alpha", "title": "Alpha", "version": alpha_version, "categories": ["Games"],
+             "download": {"package": "alpha"}}]
+
+
+def no_refresh_yet():
+    for name in (helper.CATALOG_LOCK, os.path.join(work, "refreshes")):
+        if os.path.exists(name):
+            os.remove(name)
+
+
+check("a catalog as the public registry has it", len(helper.catalog_apps({"apps": catalog("1")})), 1)
+check("as the Store keeps it", len(helper.catalog_apps({"full": {"apps": catalog("1")}, "index": {"apps": []}})), 1)
+check("as a bare list", len(helper.catalog_apps(catalog("1") + ["junk", 5])), 1)
+check("and anything else is no catalog", [helper.catalog_apps(x) for x in (None, 5, "text", {}, {"apps": "x"}, {"full": 3})], [[]] * 6)
+
+alpha = desktop("alpha", Name="Alpha", Exec="/usr/bin/alpha")
+os.remove(os.path.join(apps, "beta.desktop"))
+registry({"apps": catalog("1.2.0")})
+store_catalog(None)
+store_program(None)
+no_refresh_yet()
+
+# The record does not say which package the app is (or says a name dpkg does not
+# know) and still has the old version: the package that owns the launcher entry
+# is the app's package, and dpkg has its version.
+helper.dpkg_versions = lambda packages: {p: v for p, v in {"alpha": "1.2.0"}.items() if p in set(packages)}
+helper.dpkg_owners = lambda paths: {p: "alpha" for p in paths if p == os.path.realpath(alpha)}
+for what, record in (("no package name", {"files": [alpha], "version": "1.1.0"}),
+                     ("an unusable file name", {"files": [alpha], "deb_path": "/x/download.deb", "version": "1.1.0"}),
+                     ("a name dpkg does not know", {"files": [alpha], "package": "alpha-old", "version": "1.1.0"})):
+    installed({"u-alpha": record})
+    check("a record with %s: the owner of the entry is asked" % what,
+          (index()["Alpha"]["have"], index()["Alpha"]["new"]), ("1.2.0", ""))
+helper.dpkg_versions = lambda packages: {p: v for p, v in {"alpha": "1.1.0"}.items() if p in set(packages)}
+installed({"u-alpha": {"files": [alpha], "version": "0.9"}})
+check("and an app that really is behind is offered, at dpkg's version", (index()["Alpha"]["have"], index()["Alpha"]["new"]), ("1.1.0", "1.2.0"))
+
+
+class StoreHero(FakeHero):
+    catalog = catalog("1.2.0")
+
+    @classmethod
+    def registry_apps(cls):
+        return cls.catalog
+
+
+check("and the updater takes it, record or no record",
+      [(u.package, u.have, u.new) for u in helper.wanted_updates(StoreHero, {"u-alpha"})], [("alpha", "1.1.0", "1.2.0")])
+
+# dpkg's answer to "who owns this file", in the forms it comes in
+bindir = os.path.join(work, "bin")
+os.makedirs(bindir)
+with open(os.path.join(bindir, "dpkg-query"), "w") as out:
+    out.write("#!/bin/sh\ncat <<'END'\nalpha: /a/alpha.desktop\nbeta:arm64: /a/beta.desktop\n"
+              "one, two: /a/shared.desktop\ndiversion by ground0 from: /a/diverted.desktop\nother: /a/not-asked.desktop\nEND\n")
+os.chmod(os.path.join(bindir, "dpkg-query"), 0o755)
+path_before = os.environ["PATH"]
+os.environ["PATH"] = bindir + ":" + path_before
+check("who owns a file: one package, with or without its architecture; nothing else",
+      real_owners_function(["/a/alpha.desktop", "/a/beta.desktop", "/a/shared.desktop", "/a/diverted.desktop", "/a/gone.desktop"]),
+      {"/a/alpha.desktop": "alpha", "/a/beta.desktop": "beta"})
+os.environ["PATH"] = path_before
+
+# The Store installs what its own catalog lists. Ground0's copy of the public
+# catalog only tells it that there may be something new.
+helper.dpkg_owners = lambda paths: {}
+installed({"u-alpha": {"files": [alpha], "package": "alpha", "version": "1.1.0"}})
+check("an update leaves a note that the Store has just been asked", time.time() - os.path.getmtime(helper.CATALOG_LOCK) < 60, True)
+no_refresh_yet()
+check("the Store has no catalog yet: the public one decides", index()["Alpha"]["new"], "1.2.0")
+store_catalog(catalog("1.1.0"), age=0)
+check("the Store's catalog is the newer copy and offers nothing: not offered", (index()["Alpha"]["new"], refreshes()), ("", 0))
+check("the app keeps its category all the same", index()["Alpha"]["category"], "Games")
+store_catalog(catalog("1.1.0"), age=7200)
+store_program(catalog("1.2.0"))
+check("the Store's catalog is the older copy: it is asked to refresh, and then offers it", (index()["Alpha"]["new"], refreshes()), ("1.2.0", 1))
+no_refresh_yet()
+store_catalog(catalog("1.1.0"), age=7200)
+store_program(catalog("1.1.0"))
+check("its server is behind too: not offered", (index()["Alpha"]["new"], refreshes()), ("", 1))
+store_catalog(catalog("1.1.0"), age=7200)
+check("and it is not asked again within ten minutes", (index()["Alpha"]["new"], refreshes()), ("", 1))
+no_refresh_yet()
+store_program(None)
+check("its refresh fails: not offered, since it could not be installed", (index()["Alpha"]["new"], refreshes()), ("", 1))
+no_refresh_yet()
+helper.store_work_running = lambda: True
+check("the Store is busy: it is left alone", (index()["Alpha"]["new"], refreshes()), ("", 0))
+helper.store_work_running = lambda: False
+store_catalog(catalog("1.2.0"), age=7200)
+check("both catalogs agree: no refresh is needed", (index()["Alpha"]["new"], refreshes()), ("1.2.0", 0))
+
+# The list offered an update and the updater finds there is nothing to do (the
+# Store, once refreshed, does not have it): the list is put right there and then.
+store_catalog(None)
+check("offered while the Store had no catalog", index()["Alpha"]["new"], "1.2.0")
+with open(os.path.join(hero_dir, "zerohero_core.py"), "a") as out:
+    out.write("def registry_apps(): return %r\n" % catalog("1.1.0"))
+import importlib
+importlib.reload(stand_in)
+store_catalog(catalog("1.1.0"), age=0)          # what the Store's refresh, inside the update, left behind
+os.environ["GROUND0_DETACHED"] = "1"
+helper.finish_packages = lambda note=None: True
+check("the updater says there is nothing to update", (helper.apply_updates({"u-alpha"}), open(helper.LOG).read().splitlines()[-1]),
+      (0, "RESULT ok nothing to update"))
+helper.finish_packages = real_finish
+del os.environ["GROUND0_DETACHED"]
+rows = {f[5]: f[4] for f in (line.split("\t") for line in open(os.path.join(cache, "index.tsv")).read().splitlines())}
+check("and the app has left the list without anyone asking for a new one", rows["Alpha"], "")
+helper.dpkg_versions = real_dpkg
+store_catalog(None)
 
 # --- a launcher entry is read the way the launcher reads it --------------------
 odd = os.path.join(apps, "odd.desktop")

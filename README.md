@@ -148,6 +148,8 @@ An app can say what it needs in its own `.desktop` file, and Ground0 then does t
 - Categories and update marks follow the Store: they refresh when an app is installed, removed or updated, and when you come back from an app.
 - From 0.2.14 the Updates list goes by what is really installed (the system's package database), not by the Store's own note of it, so an app that did update no longer stays in the list. An update runs apart from the home screen, so a package that restarts the home screen while installing no longer cuts its own install short; and an install that was cut short (power lost, for example) is finished the next time Ground0 starts.
 - From 0.2.15 an update is checked after it installs ("Updated" means the new version is really there), only one update runs at a time, and the time limit is on silence rather than on the whole run, so updating many apps in one go is not cut off.
+- From 0.2.17 the Updates list and the updater decide from the same facts, so an app can no longer sit in the list while the updater answers "nothing to update". Both go by the Store's own catalog (what the Store can install; Ground0's copy of the public catalog only tells it when to have the Store look again), and both find an app's installed version through the package that owns its launcher entry when the Store's record does not name the package. When the updater does find nothing to do, the list is rebuilt there and then.
+- Updating from the home screen installs packages, which needs `sudo` to work without asking for a password. The Cardputer Zero's default account has that; an account you created or renamed yourself may not, and an update then ends with "sudo asks for a password here" and changes nothing. [0Hero's README](https://github.com/Irak4t0n/zerohero#sudo) says how to allow it and what that means.
 - Commands Ground0 reads from (`systemctl`, `nmcli`) are run in English, so a system set to another language behaves the same.
 
 ## Build
@@ -163,7 +165,7 @@ scons -j8
 export CardputerZero=y CONFIG_REPO_AUTOMATION=y
 scons -j8
 # package
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.16
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.17
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```

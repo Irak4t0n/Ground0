@@ -39,6 +39,7 @@ INDEX = os.path.join(CACHE, "index.tsv")
 REGISTRY_CACHE = os.path.join(CACHE, "registry.json")
 LOG = os.path.join(CACHE, "update.log")
 LOCK = os.path.join(CACHE, "update.lock")
+CATALOG_LOCK = os.path.join(CACHE, "catalog.lock")   # held while the Store refreshes its catalog
 HEAL_LOG = os.path.join(CACHE, "heal.log")
 HEAL_STAMP = os.path.join(CACHE, "heal.stamp")
 HEAL_EVERY = 120      # seconds; a healed package may restart the launcher, which asks again
@@ -47,6 +48,8 @@ STORE_STATE = os.environ.get("GROUND0_STORE_STATE") or os.path.join(HOME, ".loca
 APPS_DIR = os.environ.get("GROUND0_APPS_DIR", "/usr/share/APPLaunch/applications")
 REGISTRY_URL = "https://cardputerzero.github.io/generated/registry.json"
 REGISTRY_MAX_AGE = 6 * 3600
+STORE_BIN = os.environ.get("GROUND0_STORE_BIN") or "/usr/share/APPLaunch/bin/M5CardputerZero-AppStore"
+STORE_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "cardputerzero-appstore")
 ZEROHERO_DIR = "/usr/share/APPLaunch/apps/zerohero"
 
 DESKTOP_CATEGORY = [  # first match wins
@@ -87,6 +90,23 @@ def dpkg_versions(packages):
     return found
 
 
+def dpkg_owners(paths):
+    """{path: package} for the files dpkg installed, one package each."""
+    paths = sorted({p for p in paths if p})
+    if not paths:
+        return {}
+    try:
+        r = subprocess.run(["dpkg-query", "-S"] + paths, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    found = {}
+    for line in r.stdout.splitlines():
+        owner, _, path = line.partition(": ")
+        if path in paths and re.fullmatch(r"[a-z0-9][a-z0-9+.\-]*(:[a-z0-9\-]+)?", owner):
+            found[path] = owner.split(":")[0]
+    return found
+
+
 def newer(new, have):
     """True when version `new` is later than `have`, by dpkg's own rules ("0.0.2~dev0"
     and "0.0.2.dev0" are not the same thing to dpkg, and it is dpkg that installs)."""
@@ -114,8 +134,24 @@ def record_package(meta):
     return match.group(1) if match else ""
 
 
+def catalog_apps(data):
+    """The app records in a catalog file. It is somebody else's file and comes in
+    more than one shape: the public registry ({"apps": [...]}), the Store's own
+    copy ({"full": {"apps": [...]}, ...}), or a bare list. Anything else is
+    treated as "no catalog", never as an error."""
+    parts = [data.get("full"), data.get("index"), data] if isinstance(data, dict) else [data]
+    for part in parts:
+        apps = part.get("apps") if isinstance(part, dict) else part
+        if isinstance(apps, list):
+            apps = [a for a in apps if isinstance(a, dict)]
+            if apps:
+                return apps
+    return []
+
+
 def registry(allow_fetch=True):
-    """The store catalog: fresh cache, else a download, else a stale cache, else nothing."""
+    """Ground0's own copy of the public catalog: fresh cache, else a download,
+    else a stale cache, else nothing."""
     try:
         fresh = time.time() - os.path.getmtime(REGISTRY_CACHE) < REGISTRY_MAX_AGE
     except OSError:
@@ -132,14 +168,73 @@ def registry(allow_fetch=True):
                 os.remove(tmp)
             except OSError:
                 pass
-    # The catalog is somebody else's file and may change shape: anything that
-    # is not a list of app records is treated as "no catalog", never as an error.
     try:
-        data = json.load(open(REGISTRY_CACHE))
+        return catalog_apps(json.load(open(REGISTRY_CACHE)))
     except Exception:
         return []
-    apps = data.get("apps", []) if isinstance(data, dict) else data
-    return [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else []
+
+
+def store_catalog():
+    """The catalog the Store itself is using, or None when it has none yet.
+
+    The Store installs what its own catalog lists, and that catalog can differ
+    from the public one: it keeps a copy per server (Auto, Default, CN) and
+    refreshes it only when asked. The copy it refreshed last is the one it looks
+    apps up in."""
+    files = glob.glob(os.path.join(STORE_CACHE, "registry-*.json"))
+    try:
+        files.sort(key=os.path.getmtime, reverse=True)
+    except OSError:
+        return None
+    for path in files:
+        try:
+            apps = catalog_apps(json.load(open(path)))
+        except Exception:
+            continue
+        if apps:
+            return apps
+    return None
+
+
+def sync_store():
+    """Have the Store refresh its catalog, unless that was seen to in the last ten
+    minutes. Never while the Store, 0Hero or an update is at work."""
+    try:
+        if time.time() - os.path.getmtime(CATALOG_LOCK) < 600:
+            return
+    except OSError:
+        pass
+    if store_work_running():
+        return
+    with open(CATALOG_LOCK, "w") as lock:       # writing it also notes when this was last seen to
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            subprocess.run([STORE_BIN, "--sync"], timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+class Catalog:
+    """Look an installed app up in a catalog: by the Store's id, else by package name."""
+
+    def __init__(self, apps):
+        self.by_uuid, self.by_package = {}, {}
+        for a in apps or []:
+            if isinstance(a.get("uuid"), str) and a["uuid"]:
+                self.by_uuid[a["uuid"]] = a
+            download = a.get("download")
+            package = download.get("package") if isinstance(download, dict) else None
+            if isinstance(package, str) and package:    # apps without a package name must not match each other
+                self.by_package[package] = a
+
+    def find(self, uuid, package):
+        return self.by_uuid.get(uuid) or (self.by_package.get(package) if package else None)
+
+    def update_for(self, uuid, package, have):
+        """The version this catalog would bring the app to, or "" when it is current."""
+        entry = self.find(uuid, package)
+        latest = str(entry.get("version") or "") if entry else ""
+        return latest if have and newer(latest, have) else ""
 
 
 def desktop_fields(path):
@@ -166,55 +261,74 @@ def desktop_fields(path):
     return fields
 
 
-def build_index():
-    os.makedirs(CACHE, exist_ok=True)
-    apps = registry()
-    by_uuid, by_pkg = {}, {}
-    for a in apps:
-        if isinstance(a.get("uuid"), str) and a["uuid"]:
-            by_uuid[a["uuid"]] = a
-        download = a.get("download")
-        package = download.get("package") if isinstance(download, dict) else None
-        if isinstance(package, str) and package:    # apps without a package name must not match each other
-            by_pkg[package] = a
+def installed_view():
+    """{launcher entry: (store id, package, installed version)} for the apps the Store installed.
 
-    store = {}   # desktop path -> (uuid, package, installed version)
+    The Store's record says which app an entry belongs to. What is installed is
+    what dpkg says: the Store's record of the version can lag behind (an update
+    that installed but was never written back), and such an app then showed as
+    needing its update for good, however often it was updated. When dpkg does not
+    know the package by the name in the record, the package that owns the entry
+    is the app's package."""
     try:
         installed = json.load(open(os.path.join(STORE_STATE, "installed.json")))
     except Exception:
         installed = {}
     if not isinstance(installed, dict):
         installed = {}
+    view = {}
     for uuid, meta in installed.items():
         if not isinstance(meta, dict):
             continue
         files = meta.get("files")
         for path in files if isinstance(files, list) else []:
             if isinstance(path, str) and path.endswith(".desktop"):
-                store[os.path.realpath(path)] = (str(uuid), record_package(meta), str(meta.get("version") or ""))
-    # What is installed is what dpkg says is installed. The Store's own record can
-    # lag behind (an update that installed but was never written back), and an app
-    # then showed as needing its update for good, however often it was updated.
-    real = dpkg_versions(package for _, package, _ in store.values())
-    store = {path: (uuid, package, real.get(package) or have) for path, (uuid, package, have) in store.items()}
+                view[os.path.realpath(path)] = (str(uuid), record_package(meta), str(meta.get("version") or ""))
+    real = dpkg_versions(package for _, package, _ in view.values())
+    owners = dpkg_owners(path for path, (_, package, _) in view.items() if package not in real)
+    real.update(dpkg_versions(owners.values()))
+    for path, (uuid, package, recorded) in view.items():
+        if package not in real and path in owners:
+            package = owners[path]
+        view[path] = (uuid, package, real.get(package) or recorded)
+    return view
+
+
+def build_index():
+    os.makedirs(CACHE, exist_ok=True)
+    public = Catalog(registry())
+    view = installed_view()
+    # Ground0's own copy of the public catalog is how it hears of updates without
+    # waking the Store. What the Store will install is in the Store's own catalog,
+    # so that one decides. When the two disagree about an installed app and the
+    # Store's is the older copy, the Store is asked to refresh first.
+    theirs = store_catalog()
+    store = Catalog(theirs) if theirs is not None else public
+    if theirs is not None and any(public.update_for(*app) and not store.update_for(*app) for app in view.values()):
+        try:
+            behind = max(os.path.getmtime(f) for f in glob.glob(os.path.join(STORE_CACHE, "registry-*.json"))) \
+                < os.path.getmtime(REGISTRY_CACHE)
+        except (OSError, ValueError):
+            behind = False
+        if behind:
+            sync_store()
+            store = Catalog(store_catalog() or [])
 
     lines = []
     for desk in sorted(glob.glob(os.path.join(APPS_DIR, "*.desktop"))):
         f = desktop_fields(desk)
         if not f.get("Exec"):
             continue
-        uuid, package, have = store.get(os.path.realpath(desk), ("", "", ""))
-        entry = by_uuid.get(uuid) or (by_pkg.get(package) if package else None)
-        category, new = "", ""
+        uuid, package, have = view.get(os.path.realpath(desk), ("", "", ""))
+        new = store.update_for(uuid, package, have)
+        entry = public.find(uuid, package) or store.find(uuid, package)
+        category = ""
         if entry:
             categories = entry.get("categories")
             if isinstance(categories, str):
                 category = categories
             elif isinstance(categories, list) and categories and isinstance(categories[0], str):
                 category = categories[0]
-            latest = str(entry.get("version") or "")
-            if have and latest and newer(latest, have):
-                new = latest
             if isinstance(entry.get("uuid"), str) and entry["uuid"]:
                 uuid = entry["uuid"]
         if not category:
@@ -376,37 +490,37 @@ def heal():
 
 
 def wanted_updates(hero, uuids):
-    """The updates asked for, decided by this helper's own version comparison.
+    """The updates asked for, decided the way the Updates list decides: the same
+    records, the same answers from dpkg, the Store's own catalog. The list and
+    the updater then cannot go on disagreeing about an app.
 
     0Hero's engine installs them, but its own list is not used to choose: 0Hero
-    1.0.0 reads "0.1.0-rev10" and "0.1.0-rev11" as the same version, so an app
-    whose new version differs only in such a suffix stayed in the Updates list
-    for good ("nothing to update").
+    1.0.0 reads "0.1.0-rev10" and "0.1.0-rev11" as the same version, and it
+    passes over an app whose record does not name its package.
     """
-    installed = hero.installed_apps()
-    apps = hero.registry_apps()
-    by_uuid = {a["uuid"]: a for a in apps if a.get("uuid")}
-    by_package = {(a.get("download") or {}).get("package"): a for a in apps}
-    # The ids asked for come from this helper's own copy of the catalog. The Store
-    # may be reading a different server whose ids are not the same, so an app is
-    # also recognised by its package name.
-    packages = set()
-    for a in registry(allow_fetch=False):
-        download = a.get("download")
-        if a.get("uuid") in uuids and isinstance(download, dict) and download.get("package"):
-            packages.add(download["package"])
-    found = []
-    for uuid, (package, have) in installed.items():
-        app = by_uuid.get(uuid) or by_package.get(package)
-        if not app or not app.get("uuid") or not app.get("version"):
+    # Not while the index has the Store refreshing. Writing the file also notes
+    # that the Store's catalog is being looked after right now (0Hero has it
+    # refreshed first when it is more than ten minutes old).
+    with open(CATALOG_LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store = Catalog(hero.registry_apps())
+    # The ids asked for come from this helper's copy of the public catalog. The
+    # Store may be reading a server whose ids are not the same, so an app is also
+    # recognised by its package name.
+    public = Catalog(registry(allow_fetch=False))
+    packages = {package for package, a in public.by_package.items() if a.get("uuid") in uuids}
+    found = {}
+    for uuid, package, have in installed_view().values():
+        app = store.find(uuid, package)
+        if not app or not app.get("uuid"):
             continue
         if app["uuid"] not in uuids and uuid not in uuids and package not in packages:
             continue
-        if newer(app["version"], have):
-            found.append(hero.Update(app["uuid"], app.get("title") or package, package, have, app["version"]))
+        new = store.update_for(uuid, package, have)
+        if new:
+            found[app["uuid"]] = hero.Update(app["uuid"], app.get("title") or package, package, have, new)
     own = getattr(hero, "SELF_PACKAGE", "")
-    found.sort(key=lambda u: (u.package == own, u.title.lower()))   # 0Hero itself last
-    return found
+    return sorted(found.values(), key=lambda u: (u.package == own, u.title.lower()))   # 0Hero itself last
 
 
 def update_lock():
@@ -444,7 +558,7 @@ def apply_updates(uuids):
             log("RESULT failed the Store has an unfinished transaction")
             return 3
         if not hero.can_sudo():
-            log("RESULT failed needs passwordless sudo")
+            log("RESULT failed sudo asks for a password here; updates need it not to")
             return 4
         log("STATUS checking for updates")
         try:
@@ -452,6 +566,10 @@ def apply_updates(uuids):
         except (AttributeError, KeyError, TypeError, ValueError):   # a 0Hero with a different shape
             wanted = [u for u in hero.find_updates() if u.uuid in uuids]
         if not wanted:
+            try:
+                build_index()       # the list offered these: it looks again, with what was just learned
+            except Exception:
+                pass
             log("RESULT ok nothing to update")
             return 0
         total = len(wanted)
