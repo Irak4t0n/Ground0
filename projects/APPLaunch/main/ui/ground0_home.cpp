@@ -424,7 +424,7 @@ Ground0Home::Ground0Home(lv_obj_t *parent, IconLookup lookup)
     {
         const std::string helper = helper_path();
         if (access(helper.c_str(), R_OK) == 0) {
-            const char *argv[] = {"python3", helper.c_str(), "heal", nullptr};
+            const char *argv[] = {"python3", "-S", helper.c_str(), "heal", nullptr};
             ground0::run_background(argv);
         }
     }
@@ -443,6 +443,7 @@ Ground0Home::~Ground0Home()
 {
     // When the display library has already been shut down (the simulator does
     // that before it exits) its timers and objects are gone with it.
+    ground0::wipe(secret_);
     const bool display_alive = lv_is_initialized();
     if (!display_alive) save_timer_ = nullptr;
     try {
@@ -478,6 +479,7 @@ void Ground0Home::on_root_deleted(lv_event_t *event) noexcept
     self->foot_label_ = nullptr;
     self->chip_label_ = nullptr;
     self->quick_panel_ = nullptr;
+    self->ask_panel_ = self->ask_value_ = nullptr;
     self->radio_chip_ = self->radio_label_ = nullptr;
     self->detail_icon_ = self->detail_name_ = self->detail_sub_ = nullptr;
     self->rows_ = {};
@@ -661,6 +663,7 @@ void Ground0Home::rebuild()
     foot_label_ = nullptr;
     chip_label_ = nullptr;
     quick_panel_ = nullptr;
+    ask_panel_ = ask_value_ = nullptr;
     radio_chip_ = radio_label_ = nullptr;
     detail_icon_ = detail_name_ = detail_sub_ = nullptr;
     rows_ = {};
@@ -677,6 +680,7 @@ void Ground0Home::rebuild()
     paint_status();
     bind();
     if (quick_open_) build_quick();
+    if (asking_) build_ask();
 }
 
 void Ground0Home::build_bar()
@@ -1198,6 +1202,7 @@ void Ground0Home::move(int delta)
 Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
 {
     if (!root_) return Action::None;
+    if (asking_) return handle_ask_key(item);
     if (updating_) {
         // An update is running: keys wait. Esc stops waiting; the update itself carries on.
         if (item.key_code == KEY_ESC && item.key_state == KBD_KEY_PRESSED)
@@ -1493,24 +1498,42 @@ void Ground0Home::request_index()
     store_stamp_ = file_stamp(store_record_path());
     const std::string helper = helper_path();
     if (access(helper.c_str(), R_OK) != 0) return;
-    const char *argv[] = {"python3", helper.c_str(), "index", nullptr};
+    // -S: without Python's site set-up, which the helper does not use; it starts sooner.
+    const char *argv[] = {"python3", "-S", helper.c_str(), "index", nullptr};
     ground0::run_background(argv);
 }
 
 void Ground0Home::start_update(const std::vector<std::string> &uuids)
 {
-    if (updating_) return;
-    const std::string helper = helper_path();
-    std::vector<const char *> argv = {"python3", helper.c_str(), "apply"};
+    if (updating_ || asking_) return;
+    update_uuids_.clear();
     for (const std::string &uuid : uuids)
-        if (!uuid.empty()) argv.push_back(uuid.c_str());
-    if (argv.size() == 3 || access(helper.c_str(), R_OK) != 0) {
+        if (!uuid.empty()) update_uuids_.push_back(uuid);
+    ask_tries_ = 0;
+    launch_update(nullptr);
+}
+
+// Starts the updater for update_uuids_. `password` is given when it has asked for
+// one: it goes to the updater's standard input, nowhere else.
+void Ground0Home::launch_update(const std::string *password)
+{
+    const std::string helper = helper_path();
+    std::vector<const char *> argv = {"python3", "-S", helper.c_str(), "apply"};
+    if (password) argv.push_back("--password-stdin");
+    for (const std::string &uuid : update_uuids_) argv.push_back(uuid.c_str());
+    if (update_uuids_.empty() || access(helper.c_str(), R_OK) != 0) {
         launcher_toast().show("Updates are not available");
         return;
     }
     argv.push_back(nullptr);
     unlink(cache_path("update.log").c_str());
-    ground0::run_background(argv.data());
+    if (password) {
+        std::string line = *password + "\n";
+        ground0::run_background_input(argv.data(), line);
+        ground0::wipe(line);
+    } else {
+        ground0::run_background(argv.data());
+    }
     updating_ = true;
     update_ticks_ = 0;
     update_last_.clear();
@@ -1543,7 +1566,15 @@ void Ground0Home::on_update_timer(lv_timer_t *timer) noexcept
             self->update_last_ = last;
             self->update_ticks_ = 0;
         }
-        if (last.rfind("RESULT ok", 0) == 0) {
+        if (last.rfind("ASK password", 0) == 0) {
+            // sudo wants a password on this account. Stop waiting and ask for it;
+            // Enter there starts the same update again with it.
+            self->updating_ = false;
+            if (self->update_timer_) lv_timer_delete(self->update_timer_);
+            self->update_timer_ = nullptr;
+            launcher_toast().hide();
+            self->open_ask(last.find("wrong") != std::string::npos);
+        } else if (last.rfind("RESULT ok", 0) == 0) {
             self->finish_update("Updated: " + rest(10));
         } else if (last.rfind("RESULT failed", 0) == 0) {
             self->finish_update("Update failed: " + rest(14));
@@ -1556,6 +1587,126 @@ void Ground0Home::on_update_timer(lv_timer_t *timer) noexcept
         }
     } catch (...) {
     }
+}
+
+// ------------------------------------------------------------ password panel
+
+namespace {
+constexpr int kAskW = 264;
+constexpr int kAskH = 78;
+constexpr int kAskHead = 19;
+constexpr int kAskTries = 3;
+constexpr std::size_t kAskMax = 128;      // bytes, as the launcher's own sudo prompt allows
+}
+
+void Ground0Home::open_ask(bool wrong)
+{
+    if (!root_) return;
+    if (wrong && ++ask_tries_ >= kAskTries) {
+        close_ask();
+        launcher_toast().show("Update failed: wrong password");
+        return;
+    }
+    ground0::wipe(secret_);
+    asking_ = true;
+    ask_wrong_ = wrong;
+    if (ask_panel_) lv_obj_delete(ask_panel_);
+    ask_panel_ = ask_value_ = nullptr;
+    build_ask();
+}
+
+void Ground0Home::close_ask()
+{
+    asking_ = false;
+    ask_wrong_ = false;
+    ground0::wipe(secret_);
+    if (ask_panel_) lv_obj_delete(ask_panel_);
+    ask_panel_ = ask_value_ = nullptr;
+}
+
+void Ground0Home::build_ask()
+{
+    const ground0::Theme &t = ground0::theme();
+    ask_panel_ = box(root_, (kScreenW - kAskW) / 2, (kScreenH - kAskH) / 2 + 2, kAskW, kAskH, t.face);
+    ask_value_ = nullptr;
+    if (!ask_panel_) return;
+    lv_obj_set_style_radius(ask_panel_, t.win_radius, LV_PART_MAIN);
+    lv_obj_set_style_clip_corner(ask_panel_, true, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ask_panel_, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(ask_panel_, hex(t.accent), LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(ask_panel_, 10, LV_PART_MAIN);
+    lv_obj_set_style_shadow_color(ask_panel_, hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_shadow_opa(ask_panel_, LV_OPA_60, LV_PART_MAIN);
+
+    const lv_font_t *bold = chip_font();
+    const lv_font_t *small = small_font();
+    lv_obj_t *head = box(ask_panel_, 0, 0, kAskW, kAskHead, t.bar);
+    if (head) {
+        gradient(head, t.bar, t.bar_b, t.bar_fill == ground0::Fill::GradH);
+        text(head, 8, centred(kAskHead, bold), 120, bold, t.bar_text, "Password");
+        text(head, kAskW - 148, centred(kAskHead, small), 140, small, t.bar_text, "Enter OK  Esc cancel",
+             LV_TEXT_ALIGN_RIGHT);
+    }
+    text(ask_panel_, 10, kAskHead + 6, kAskW - 20, small, t.text,
+         ask_wrong_ ? "Wrong password. Try again." : "Updates install as root. Your password:");
+    lv_obj_t *field = box(ask_panel_, 10, kAskHead + 24, kAskW - 20, 22, t.desk);
+    if (field) {
+        lv_obj_set_style_radius(field, t.radius, LV_PART_MAIN);
+        lv_obj_set_style_border_width(field, 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(field, hex(t.line), LV_PART_MAIN);
+        const uint32_t ink = reads_on(t.text, t.desk) ? t.text : t.strip_text;
+        ask_value_ = text(field, 6, centred(22, small), kAskW - 32, small, ink, "");
+    }
+    paint_ask();
+}
+
+// Only the number of characters is ever drawn.
+void Ground0Home::paint_ask()
+{
+    if (!ask_value_) return;
+    std::size_t typed = 0;
+    for (const char c : secret_)
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) ++typed;
+    std::string shown(std::min<std::size_t>(typed, 30), '*');
+    shown += '_';
+    set_label(ask_value_, shown.c_str());
+}
+
+Ground0Home::Action Ground0Home::handle_ask_key(const struct key_item &item)
+{
+    // Raw keys, as in search: every key is a character here.
+    const uint32_t code = item.key_code;
+    if (item.key_state == KBD_KEY_RELEASED) return Action::Handled;
+
+    if (code == KEY_ESC) {
+        close_ask();
+        launcher_toast().show("Update cancelled");
+        return Action::Handled;
+    }
+    if (code == KEY_ENTER) {
+        if (item.key_state != KBD_KEY_PRESSED || secret_.empty()) return Action::Handled;
+        std::string password;
+        password.swap(secret_);
+        close_ask();
+        launch_update(&password);
+        ground0::wipe(password);
+        return Action::Handled;
+    }
+    if (code == KEY_BACKSPACE) {
+        while (!secret_.empty() && (static_cast<unsigned char>(secret_.back()) & 0xC0) == 0x80) secret_.pop_back();
+        if (!secret_.empty()) secret_.pop_back();
+        paint_ask();
+        return Action::Handled;
+    }
+    // A key still held from before the panel opened repeats; it is not typing.
+    if (item.key_state != KBD_KEY_PRESSED) return Action::Handled;
+    const unsigned char first = static_cast<unsigned char>(item.utf8[0]);
+    if (first >= 0x20 && first != 0x7F && !(item.mods & (KBD_MOD_CTRL | KBD_MOD_ALT)) &&
+        secret_.size() + std::strlen(item.utf8) <= kAskMax) {
+        secret_ += item.utf8;
+        paint_ask();
+    }
+    return Action::Handled;
 }
 
 // ---------------------------------------------------------------- quick panel

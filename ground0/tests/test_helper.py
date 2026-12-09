@@ -6,6 +6,7 @@ change shape with any Store update, and must never fail on them."""
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -180,6 +181,7 @@ check("no hand-over without a user session", helper.hand_over(["heal"]), False)
 if saved_runtime is not None:
     os.environ["XDG_RUNTIME_DIR"] = saved_runtime
 
+real_cut_short = helper.cut_short
 # heal(): quiet when all is well, leaves a fresh Store record and a live install alone.
 calls = []
 helper.cut_short = lambda listing=None: []
@@ -312,6 +314,39 @@ check("earlier", helper.newer("0.1.0-rev10", "0.1.0-rev11"), False)
 check("tilde and dot spellings of one version", helper.newer("0.0.2~dev0", "0.0.2.dev0"), False)
 check("tilde version against an older one", helper.newer("0.0.2~dev0", "0.0.1.dev0"), True)
 check("nothing known is not an update", (helper.newer("1.0", ""), helper.newer("", "1.0")), (False, False))
+# dpkg's rules are applied by the helper itself: starting dpkg for every app with
+# an update made the list slow to build on the device.
+for new_version, have_version, wanted in (
+        ("1.0-2", "1.0-1", True), ("1.0-1", "1.0-2", False), ("1.10", "1.9", True), ("1.0-rev10", "1.0-rev9", True),
+        ("1:0.1", "9.9", True), ("9.9", "1:0.1", False), ("2:1.0", "1:9.0", True),
+        ("1.0~rc1", "1.0", False), ("1.0", "1.0~rc1", True), ("1.0~~", "1.0~", False), ("1.0+b1", "1.0", True),
+        ("1.0a", "1.0", True), ("1.0", "1.0a", False), ("1.0-1+b2", "1.0-1", True), ("1.0-1~bpo1", "1.0-1", False),
+        ("1.19.0.cardputer.zero.10", "1.19.0.cardputer.zero.7", True), ("0.1.2-m5stack2", "0.1.2-m5stack1", True),
+        ("1.0-1-2", "1.0-1-1", True), ("1.A", "1.a", False), ("1.a", "1.A", True)):
+    check("dpkg's order: %s against %s" % (new_version, have_version), helper.newer(new_version, have_version), wanted)
+# Only a version written two ways counts as "the same". The rule used to be wider
+# (the first number in each part), and hid real updates such as these.
+check("a bump inside a word is an update", (helper.newer("0.1.2-m5stack2", "0.1.2-m5stack1"), helper.newer("1.0b", "1.0a"), helper.newer("1.0.1", "1.0-1")),
+      (True, True, True))
+check("an epoch is not a spelling", helper.newer("1:0.1-2", "1.0.1-2"), True)
+check("two spellings of one version are not an update, either way",
+      [helper.newer(a, b) for a, b in (("2.0.0", "2.0"), ("2.0", "2.0.0"), ("0.0.2~dev0", "0.0.2.dev0"), ("0.0.2.dev0", "0.0.2~dev0"))], [False] * 4)
+check("text that is no version at all goes by its numbers", (helper.newer("banana", "1.0"), helper.newer("v2", "v1"), helper.newer("1.0", "banana")),
+      (False, True, True))
+versions = ["1.0", "1.0-1", "1.0-0", "1:0.1-2", "0.0.3~dev0", "0.0.3.dev0", "0.0.3", "0.0.3+b1", "0.1.0-rev10", "0.1.0-rev9",
+            "1.0~rc1-1", "1.0-1~bpo1", "007", "7.1", "1.a", "1.+", "1.0-1-2", "0.5.0-rev3"]
+try:
+    asked = [(a, b, subprocess.run(["dpkg", "--compare-versions", a, "gt", b], capture_output=True))
+             for a in versions for b in versions if helper._spelling(a) != helper._spelling(b)]
+except OSError:
+    asked = []                                  # no dpkg on this machine: the table above stands alone
+check("and it agrees with dpkg on every pair (%d asked)" % len(asked),
+      [(a, b) for a, b, r in asked if helper.newer(a, b) != (r.returncode == 0)], [])
+real_run = helper.subprocess.run
+helper.subprocess.run = lambda *a, **k: (_ for _ in ()).throw(AssertionError("a program was started"))
+helper.newer.cache_clear()
+check("no program is started to compare versions", helper.newer("2.0-1", "1.0-1"), True)
+helper.subprocess.run = real_run
 check("package name from the record", helper.record_package({"package": "alpha"}), "alpha")
 check("package name from the download's file name",
       helper.record_package({"deb_path": "/x/abcdef0123456789-doom-zero-dev0_0.0.2.dev0_arm64.deb"}), "doom-zero-dev0")
@@ -509,6 +544,433 @@ check("only [Desktop Entry] counts, blanks around = are ignored, the last of a r
       helper.desktop_fields(odd), {"Name": "Odd One", "Exec": "/usr/bin/odd --last"})
 check("and such an entry is in the index under the launcher's Exec", index()["Odd One"]["exec"], "/usr/bin/odd --last")
 os.remove(odd)
+
+# --- answers kept until the file they came from changes ------------------------
+def aged(path, seconds=60):
+    """Make a file look as if it was last written `seconds` ago (an answer is only
+    kept for a file that has been left alone for a while)."""
+    then = time.time() - seconds
+    os.utime(path, (then, then))
+
+
+big = os.path.join(work, "registry-big.json")
+entry = {"uuid": "u-big", "title": "Big", "version": "1.0", "categories": ["Games"], "description": "x" * 5000,
+         "download": {"package": "big", "url": "https://example.invalid/big.deb", "sha256": "0" * 64}}
+with open(big, "w") as out:
+    json.dump({"full": {"apps": [entry]}, "index": {"apps": [entry]}}, out)
+aged(big)
+parses = []
+real_catalog_apps = helper.catalog_apps
+helper.catalog_apps = lambda data: parses.append(1) or real_catalog_apps(data)
+first = helper.read_catalog(big)
+check("a catalog is cut down to what is used", first, [{"uuid": "u-big", "title": "Big", "version": "1.0", "categories": ["Games"], "download": {"package": "big"}}])
+check("and read again without going through the whole file", (helper.read_catalog(big), len(parses)), (first, 1))
+entry["version"] = "2.0"
+with open(big, "w") as out:
+    json.dump({"full": {"apps": [entry]}, "index": {"apps": [entry]}}, out)
+check("a catalog written a moment ago is read in full, the old answer is not used", (helper.read_catalog(big)[0]["version"], len(parses)), ("2.0", 2))
+check("and read in full again: nothing is kept for a file that fresh", (helper.read_catalog(big)[0]["version"], len(parses)), ("2.0", 3))
+aged(big, 30)
+check("once it has been left alone, its answer is kept", (helper.read_catalog(big)[0]["version"], helper.read_catalog(big)[0]["version"], len(parses)), ("2.0", "2.0", 4))
+with open(os.path.join(cache, "slim-registry-big.json"), "w") as out:
+    out.write("{ not json")
+check("a kept answer that cannot be read is ignored", (helper.read_catalog(big)[0]["version"], len(parses)), ("2.0", 5))
+kept_file = json.load(open(os.path.join(cache, "slim-registry-big.json")))
+kept_file["value"] = "not a list"
+json.dump(kept_file, open(os.path.join(cache, "slim-registry-big.json"), "w"))
+check("so is one of the wrong shape", (helper.read_catalog(big)[0]["version"], len(parses)), ("2.0", 6))
+os.remove(big)
+try:
+    helper.read_catalog(big)
+    gone = "read"
+except OSError:
+    gone = "error"
+check("a catalog that is gone is an error, kept answer or not", gone, "error")
+helper.catalog_apps = real_catalog_apps
+
+# dpkg's answers are kept the same way, by the state of dpkg's own records.
+dpkg_dir = os.path.join(work, "dpkg")
+for d in ("updates", "info"):
+    os.makedirs(os.path.join(dpkg_dir, d))
+with open(os.path.join(dpkg_dir, "status"), "w") as out:
+    out.write("Package: one\nVersion: 1.0\n")
+for name in ("status", "updates", "info"):
+    aged(os.path.join(dpkg_dir, name))
+real_dpkg_dir, helper.DPKG_DIR = helper.DPKG_DIR, dpkg_dir
+asked = []
+installed_now = {"one": "1.0"}
+real_ask_versions, real_ask_owners = helper.ask_dpkg_versions, helper.ask_dpkg_owners
+helper.ask_dpkg_versions = lambda packages: asked.append(list(packages)) or {p: installed_now[p] for p in packages if p in installed_now}
+helper.ask_dpkg_owners = lambda paths: asked.append(list(paths)) or {p: "one" for p in paths if p == "/one.desktop"}
+check("dpkg is asked once", (helper.dpkg_versions(["one", "none"]), asked), ({"one": "1.0"}, [["none", "one"]]))
+check("and not again for what it has answered, a package it does not have included",
+      (helper.dpkg_versions(["one"]), helper.dpkg_versions(["none"]), asked), ({"one": "1.0"}, {}, [["none", "one"]]))
+check("only for what is new", (helper.dpkg_versions(["one", "two"]), asked[1:]), ({"one": "1.0"}, [["two"]]))
+check("who owns a file is kept as well", (real_owners_function(["/one.desktop", "/x"]), real_owners_function(["/one.desktop", "/x"]), asked[2:]),
+      ({"/one.desktop": "one"}, {"/one.desktop": "one"}, [["/one.desktop", "/x"]]))
+helper._dpkg.update(stamp=None, versions={}, owners={})       # as a helper started later would be
+check("a later run of the helper reads the kept answers", (helper.dpkg_versions(["one", "none"]), len(asked)), ({"one": "1.0"}, 3))
+installed_now["one"] = "2.0"
+with open(os.path.join(dpkg_dir, "status"), "w") as out:
+    out.write("Package: one\nVersion: 2.0\n")
+check("dpkg's records were written a moment ago: it is asked, whatever was kept", (helper.dpkg_versions(["one"]), len(asked)), ({"one": "2.0"}, 4))
+check("and asked again: nothing is kept while they are that fresh", (helper.dpkg_versions(["one"]), len(asked)), ({"one": "2.0"}, 5))
+aged(os.path.join(dpkg_dir, "status"), 30)
+check("left alone, the new answer is kept", (helper.dpkg_versions(["one"]), helper.dpkg_versions(["one"]), len(asked)), ({"one": "2.0"}, {"one": "2.0"}, 6))
+aged(os.path.join(dpkg_dir, "updates"), 20)          # an install under way leaves its notes here first
+installed_now["one"] = "3.0"
+check("a change in dpkg's folder of updates under way counts as a change", (helper.dpkg_versions(["one"]), len(asked)), ({"one": "3.0"}, 7))
+
+
+def install_meanwhile(packages):
+    asked.append(list(packages))
+    answer = {p: installed_now[p] for p in packages if p in installed_now}
+    if len(asked) == 8:                 # dpkg finishes something just as it is asked
+        installed_now["three"] = "9.0"
+        aged(os.path.join(dpkg_dir, "status"), 10)
+    return answer
+
+
+helper.ask_dpkg_versions = install_meanwhile
+check("dpkg changes while it is being asked: it is asked afresh, and the first answer is not kept",
+      (helper.dpkg_versions(["three"]), len(asked), helper.dpkg_versions(["three"]), len(asked)), ({"three": "9.0"}, 9, {"three": "9.0"}, 10))
+helper.ask_dpkg_versions = lambda packages: None
+check("dpkg cannot be asked: what is known is still given, nothing is made up", (helper.dpkg_versions(["three", "four"]), ), ({"three": "9.0"},))
+os.remove(os.path.join(dpkg_dir, "status"))
+helper.ask_dpkg_versions = lambda packages: asked.append(list(packages)) or {"one": "3.0"}
+check("no records to go by: dpkg is simply asked", (helper.dpkg_versions(["one"]), helper.dpkg_versions(["one"]), len(asked)), ({"one": "3.0"}, {"one": "3.0"}, 12))
+helper.ask_dpkg_versions, helper.ask_dpkg_owners, helper.DPKG_DIR = real_ask_versions, real_ask_owners, real_dpkg_dir
+helper._dpkg.update(stamp=None, versions={}, owners={})
+
+# The index is the same whether its inputs were read in full or taken from what was kept.
+for stale in os.listdir(apps):
+    os.remove(os.path.join(apps, stale))
+have(u_keep=("keepme", "1.0"), u_cur=("current", "2.0"))
+registry({"apps": [{"uuid": "u-keep", "title": "Keep Me", "version": "1.5", "categories": ["Games"], "download": {"package": "keepme"}},
+                   {"uuid": "u-cur", "title": "Current", "version": "2.0", "categories": "Tools", "download": {"package": "current"}}]})
+store_catalog(None)
+helper.dpkg_versions = lambda packages: {}
+for name in os.listdir(cache):
+    if name.startswith("slim-"):
+        os.remove(os.path.join(cache, name))
+helper.build_index()
+cold = open(helper.INDEX).read()
+aged(os.path.join(cache, "registry.json"), 30)
+helper.build_index()
+check("the public catalog's answer was kept", os.path.exists(os.path.join(cache, "slim-registry.json")), True)
+helper.catalog_apps = lambda data: [][0]           # reading a catalog in full would now fail
+helper.build_index()
+check("and the index built from it is the same index", (open(helper.INDEX).read(), "u-keep\t1.0\t1.5" in cold), (cold, True))
+helper.catalog_apps = real_catalog_apps
+helper.dpkg_versions = real_dpkg
+
+# --- an account where sudo asks for a password ---------------------------------
+# A stand-in sudo that behaves as the real one does with no terminal: it checks a
+# password given on standard input, and then remembers it for the process that
+# started it (and for no other), until told to forget.
+fake_bin, sudo_state, runtime = (os.path.join(work, d) for d in ("fake-bin", "sudo-state", "runtime"))
+for d in (fake_bin, sudo_state, runtime):
+    os.makedirs(d)
+os.chmod(runtime, 0o700)
+with open(os.path.join(fake_bin, "sudo"), "w") as out:
+    out.write("""#!%s
+import os, sys
+state = os.environ["FAKE_SUDO_DIR"]
+ticket = os.path.join(state, "ticket-%%d" %% os.getppid())
+args = sys.argv[1:]
+with open(os.path.join(state, "calls"), "a") as calls:
+    calls.write(" ".join(args) + "\\n")
+mode = open(os.path.join(state, "mode")).read().strip()
+if args[:1] == ["-k"]:
+    if os.path.exists(ticket): os.unlink(ticket)
+    sys.exit(0)
+if "-S" in args and "-v" in args:
+    if mode == "refused":
+        sys.exit("Sorry, user tester may not run sudo on this host.")
+    if sys.stdin.readline().rstrip("\\n") != open(os.path.join(state, "password")).read():
+        sys.exit("sudo: 1 incorrect password attempt")
+    if mode != "every time": open(ticket, "w").close()
+    sys.exit(0)
+if args[:1] == ["-n"]:
+    if not os.path.exists(ticket):
+        sys.exit("sudo: a password is required")
+    if args[1:] in (["-v"], ["true"]): sys.exit(0)
+    os.execvp(args[1], args[1:])
+sys.exit(2)
+""" % sys.executable)
+with open(os.path.join(fake_bin, "systemd-run"), "w") as out:
+    out.write("""#!%s
+import os, subprocess, sys
+args, env = sys.argv[1:], dict(os.environ)
+while args and args[0].startswith("--"):
+    option = args.pop(0)
+    if option.startswith("--setenv="):
+        name, _, value = option[len("--setenv="):].partition("=")
+        env[name] = value
+subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL, start_new_session=True)
+""" % sys.executable)
+for program in ("sudo", "systemd-run"):
+    os.chmod(os.path.join(fake_bin, program), 0o755)
+
+
+def sudo_is(mode, password="s3cret pass"):
+    for name, value in (("mode", mode), ("password", password)):
+        with open(os.path.join(sudo_state, name), "w") as out:
+            out.write(value)
+    for name in os.listdir(sudo_state):
+        if name.startswith("ticket-") or name == "calls":
+            os.remove(os.path.join(sudo_state, name))
+
+
+def sudo_calls():
+    try:
+        return open(os.path.join(sudo_state, "calls")).read().splitlines()
+    except OSError:
+        return []
+
+
+real_path = os.environ["PATH"]
+os.environ.update(PATH=fake_bin + os.pathsep + real_path, FAKE_SUDO_DIR=sudo_state)
+sudo_is("password")
+check("sudo asks: it will not run a command as it is", helper.can_sudo(), False)
+check("a wrong password is said to be wrong", (helper.authenticate("nope"), helper.can_sudo()), ("wrong", False))
+check("the right one is taken, and sudo then runs commands for this process", (helper.authenticate("s3cret pass"), helper.can_sudo()), ("", True))
+check("another process is not covered by it",
+      subprocess.run([sys.executable, "-c", "import subprocess,sys; sys.exit(subprocess.run(['sudo','-n','true'],capture_output=True).returncode)"]).returncode, 1)
+check("where sudo is not asking, a password is not checked at all", (helper.authenticate("anything"), [c for c in sudo_calls() if "-S" in c][2:]), ("", []))
+helper.forget_sudo()
+check("and it is forgotten when the work is done", helper.can_sudo(), False)
+sudo_is("refused")
+check("an account that may not use sudo at all", helper.authenticate("s3cret pass"), "refused")
+sudo_is("every time")
+check("a sudo set to ask every single time", helper.authenticate("s3cret pass"), "again")
+
+# The password travels through a named pipe in the user's own runtime folder.
+os.environ["XDG_RUNTIME_DIR"] = runtime
+pipe = os.path.join(runtime, "ground0-auth-test")
+os.mkfifo(pipe, 0o600)
+os.environ["GROUND0_AUTH"] = pipe
+import threading
+sender = threading.Thread(target=helper.send_secret, args=(pipe, "p\u00e4ss w\u00f6rd"))
+sender.start()
+check("a password handed over arrives whole", helper.receive_secret(), "p\u00e4ss w\u00f6rd")
+sender.join()
+check("and the pipe is gone afterwards, with nothing left to read it from", (os.path.exists(pipe), "GROUND0_AUTH" in os.environ), (False, False))
+plain = os.path.join(runtime, "ground0-auth-file")
+with open(plain, "w") as out:
+    out.write("from a file\n")
+os.environ["GROUND0_AUTH"] = plain
+check("only a pipe is read, never a file somebody left there", helper.receive_secret(), None)
+os.remove(plain)
+elsewhere = os.path.join(work, "ground0-auth-elsewhere")
+os.mkfifo(elsewhere, 0o600)
+os.environ["GROUND0_AUTH"] = elsewhere
+check("and only in the user's runtime folder", helper.receive_secret(), None)
+os.remove(elsewhere)
+helper.SECRET_WAIT = 0.3
+os.mkfifo(pipe, 0o600)
+os.environ["GROUND0_AUTH"] = pipe
+check("a password that never comes is not waited for for ever", helper.receive_secret(), None)
+os.mkfifo(pipe, 0o600)
+check("nor is a reader that never comes", helper.send_secret(pipe, "x"), False)
+os.remove(pipe)
+helper.SECRET_WAIT = 30
+
+# The whole update, with the stand-in engine asking sudo the way 0Hero's does.
+stand_in.can_sudo = helper.can_sudo
+stand_in.registry_apps = lambda: [{"uuid": "u-good", "title": "Good", "version": "2.0", "download": {"package": "good"}}]
+registry({"apps": stand_in.registry_apps()})
+os.environ["GROUND0_DETACHED"] = "1"
+helper.dpkg_versions = lambda packages: dict(stand_in.INSTALLED)
+helper.finish_packages = lambda note=None: True
+stand_in.INSTALLED["good"] = "1.0"
+have(u_good=("good", "1.0"))
+sudo_is("password")
+check("an update with the right password runs", (helper.apply_updates({"u-good"}, "s3cret pass"), open(helper.LOG).read().splitlines()[-1]),
+      (0, "RESULT ok 1 updated"))
+check("sudo was asked to check it first and to forget it last",
+      ([c for c in sudo_calls() if c != "-n true"][0], sudo_calls()[-1], helper.can_sudo()), ("-S -p  -v", "-k", False))
+check("and the password was on no command line", [c for c in sudo_calls() if "s3cret" in c], [])
+stand_in.INSTALLED["good"] = "1.0"
+check("with a wrong one nothing runs and the launcher is told to ask again",
+      (helper.apply_updates({"u-good"}, "nope"), open(helper.LOG).read().splitlines()[-1], stand_in.INSTALLED["good"]), (4, "ASK password wrong", "1.0"))
+check("without one, as before: the plain reason", (helper.apply_updates({"u-good"}), open(helper.LOG).read().splitlines()[-1]),
+      (4, "RESULT failed sudo asks for a password here; updates need it not to"))
+sudo_is("refused")
+check("an account that may not use sudo is told so", (helper.apply_updates({"u-good"}, "s3cret pass"), open(helper.LOG).read().splitlines()[-1]),
+      (4, "RESULT failed this account may not use sudo"))
+del os.environ["GROUND0_DETACHED"]
+helper.dpkg_versions = real_dpkg
+helper.finish_packages = real_finish
+
+# From the launcher's side: the helper as a program, started twice.
+engine = os.path.join(work, "engine")
+os.makedirs(engine)
+marker = os.path.join(work, "ran-as-root")
+with open(os.path.join(engine, "zerohero_core.py"), "w") as out:
+    out.write("""
+import subprocess
+class Update:
+    uuid, title, package, have, new, status, error = "u-one", "One", "ground0-test-no-such-package", "1.0", "2.0", "", ""
+def store_busy(): return False
+def repair_pending(): return True
+def can_sudo(): return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+def find_updates(): return [Update()]
+def run_updates(ups, on_change):
+    failed = []
+    for u in ups:
+        done = subprocess.run(["sudo", "-n", "touch", %r]).returncode == 0
+        u.status, u.error = ("done", "") if done else ("failed", "sudo refused")
+        on_change(u)
+        if not done: failed.append(u)
+    return failed
+""" % marker)
+program_env = dict(os.environ, GROUND0_ZEROHERO_DIR=engine)
+program_env.pop("GROUND0_DETACHED", None)
+program_env.pop("GROUND0_AUTH", None)
+
+
+def as_program(arguments, typed=None):
+    """Run the helper as the launcher does; the last line of the update log once it settles."""
+    if os.path.exists(helper.LOG):
+        os.remove(helper.LOG)
+    subprocess.run([sys.executable, HELPER, "apply"] + arguments, env=program_env, timeout=60,
+                   input=typed, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    last = ""
+    for _ in range(300):
+        try:
+            last = (open(helper.LOG).read().splitlines() or [""])[-1]
+        except OSError:
+            last = ""
+        if last.startswith(("RESULT", "ASK")):
+            break
+        time.sleep(0.1)
+    return last
+
+
+sudo_is("password")
+program_env["GROUND0_ZEROHERO_DIR"] = os.path.join(work, "no-engine-here")
+check("without 0Hero there is nothing a password could do, so none is asked for", as_program(["u-one"]), "RESULT failed 0Hero is not installed")
+program_env["GROUND0_ZEROHERO_DIR"] = engine
+check("the launcher asks for an update and sudo wants a password: it is told to ask", (as_program(["u-one"]), os.path.exists(marker)), ("ASK password", False))
+check("it comes back with a wrong one: ask again", (as_program(["--password-stdin", "u-one"], "nope\n"), os.path.exists(marker)), ("ASK password wrong", False))
+check("it comes back with the right one: the update runs, in its own unit, as root",
+      (as_program(["--password-stdin", "u-one"], "s3cret pass\n"), os.path.exists(marker)), ("RESULT ok 1 updated", True))
+time.sleep(0.3)
+check("the password was on no command line, and nothing is left where it was passed",
+      ([c for c in sudo_calls() if "s3cret" in c], os.listdir(runtime), sudo_calls()[-1]), ([], [], "-k"))
+os.environ["PATH"] = real_path
+
+# --- the check at every start of the home screen costs next to nothing ----------
+quiet_bin, start_log = os.path.join(work, "quiet-bin"), os.path.join(work, "started")
+os.makedirs(quiet_bin)
+for program, body in (("systemd-run", "echo systemd-run >> %s\n" % start_log),
+                      ("pgrep", "echo pgrep >> %s\nexit 1\n" % start_log),
+                      ("dpkg-query", "echo dpkg-query >> %s\nprintf 'ii \\tfine\\n'\ncat %s 2>/dev/null\nexit 0\n"
+                       % (start_log, os.path.join(work, "broken-packages")))):
+    with open(os.path.join(quiet_bin, program), "w") as out:
+        out.write("#!/bin/sh\n" + body)
+    os.chmod(os.path.join(quiet_bin, program), 0o755)
+
+
+def started():
+    try:
+        return open(start_log).read().split()
+    except OSError:
+        return []
+
+
+with open(os.path.join(dpkg_dir, "status"), "w") as out:
+    out.write("Package: fine\n")
+for name in ("status", "updates", "info"):
+    aged(os.path.join(dpkg_dir, name))
+helper.DPKG_DIR = dpkg_dir
+helper.cut_short = real_cut_short
+os.environ["PATH"] = quiet_bin + os.pathsep + real_path
+os.environ["XDG_RUNTIME_DIR"] = runtime
+for name in ("unfinished.json", "heal.stamp"):
+    if os.path.exists(os.path.join(cache, name)):
+        os.remove(os.path.join(cache, name))
+if os.path.exists(os.path.join(store, "pending-package.json")):
+    os.remove(os.path.join(store, "pending-package.json"))
+check("the first start asks dpkg once and starts nothing else", (helper.main(["heal"]), started()), (0, ["dpkg-query"]))
+check("every start after that asks nobody at all", (helper.main(["heal"]), helper.main(["heal"]), started()), (0, 0, ["dpkg-query"]))
+with open(os.path.join(work, "broken-packages"), "w") as out:
+    out.write("iF \thalf-done\n")
+with open(os.path.join(dpkg_dir, "status"), "w") as out:
+    out.write("Package: fine\nPackage: half-done\n")
+aged(os.path.join(dpkg_dir, "status"), 30)
+check("dpkg's records change and a package is half installed: now the work is handed on",
+      (helper.main(["heal"]), started()[1:]), (0, ["dpkg-query", "systemd-run"]))
+os.remove(os.path.join(work, "broken-packages"))
+aged(os.path.join(dpkg_dir, "status"), 20)
+os.remove(start_log)
+with open(os.path.join(store, "pending-package.json"), "w") as out:
+    out.write("{}")
+check("a Store record that is seconds old is an install just starting: left alone", (helper.main(["heal"]), started()), (0, ["dpkg-query"]))
+aged(os.path.join(store, "pending-package.json"), 300)
+check("an old one is handed on", (helper.main(["heal"]), started()), (0, ["dpkg-query", "systemd-run"]))
+os.remove(os.path.join(store, "pending-package.json"))
+os.environ["PATH"] = real_path
+helper.DPKG_DIR = real_dpkg_dir
+helper._dpkg.update(stamp=None, versions={}, owners={})
+
+# --- the system's language setting does not change what is read or written -----
+for stale in os.listdir(apps):
+    os.remove(os.path.join(apps, stale))
+with open(os.path.join(apps, "kana.desktop"), "w", encoding="utf-8") as out:
+    out.write("[Desktop Entry]\nName[ja]=\u304b\u306a\u30a2\u30d7\u30ea\nComment=caf\u00e9 \u2014 \u6f22\u5b57\n"
+              "Name=\u304b\u306a Reader\nExec=/usr/bin/kana\n")
+with open(os.path.join(cache, "registry.json"), "w", encoding="utf-8") as out:
+    json.dump({"apps": [{"uuid": "u-kana", "package": "kana", "version": "1.0", "category": "Tools",
+                         "description": "\u6f22\u5b57\u3068\u304b\u306a caf\u00e9"}]}, out, ensure_ascii=False)
+os.utime(os.path.join(cache, "registry.json"))
+installed({})
+
+
+def index_under(charmap, language):
+    """The index as the helper writes it when started on a system set to that encoding;
+    None when this machine cannot make such a setting to test with."""
+    locales = os.path.join(work, "locales")
+    os.makedirs(locales, exist_ok=True)
+    name = "%s.%s" % (language, charmap)
+    try:
+        made = subprocess.run(["localedef", "-i", language, "-f", charmap, os.path.join(locales, name)],
+                              capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not os.path.isdir(os.path.join(locales, name)):
+        return None
+    environment = dict(os.environ, LOCPATH=locales, LC_ALL=name, LANG=name)
+    environment.pop("PYTHONUTF8", None)
+    probe = subprocess.run([sys.executable, "-c", "import locale; print(locale.getpreferredencoding(False))"],
+                           env=environment, capture_output=True, timeout=60)
+    if probe.stdout.strip().lower().replace(b"-", b"") == b"utf8":
+        return None
+    if os.path.exists(helper.INDEX):
+        os.remove(helper.INDEX)
+    run = subprocess.run([sys.executable, HELPER, "index"], env=environment, capture_output=True, timeout=120)
+    if run.returncode != 0 or not os.path.exists(helper.INDEX):
+        return "failed: %r" % run.stderr[-200:]
+    with open(helper.INDEX, "rb") as written:
+        return written.read()
+
+
+helper.build_index()
+with open(helper.INDEX, "rb") as written:
+    expected = written.read()
+check("a title in another script is kept as it is", "\u304b\u306a Reader".encode("utf-8") in expected, True)
+tried = 0
+for charmap, language in (("EUC-JP", "ja_JP"), ("BIG5", "zh_TW"), ("GB2312", "zh_CN"), ("EUC-KR", "ko_KR"),
+                          ("ISO-8859-1", "en_US")):
+    got = index_under(charmap, language)
+    if got is None:
+        continue
+    tried += 1
+    check("the index on a system set to %s is the one a UTF-8 system gets" % charmap, got, expected)
+if not tried:
+    print("helper: note: no other system encoding could be set up here, so that part was not tested")
 
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))

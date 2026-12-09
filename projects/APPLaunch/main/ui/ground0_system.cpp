@@ -240,6 +240,44 @@ void run_background(const char *const *argv)
     if (pid > 0) children().push_back(pid);
 }
 
+void run_background_input(const char *const *argv, const std::string &input)
+{
+    if (!argv || !argv[0]) return;
+    reap_background();
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) return;
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(ends[0], STDIN_FILENO);
+        const int null = open("/dev/null", O_RDWR);
+        if (null >= 0) {
+            dup2(null, STDOUT_FILENO);
+            dup2(null, STDERR_FILENO);
+            if (null > STDERR_FILENO) close(null);
+        }
+        execvp(argv[0], const_cast<char *const *>(argv));
+        _exit(127);
+    }
+    if (pid > 0) {
+        children().push_back(pid);
+        // Short enough to fit the pipe whole, so this cannot wait; and written while
+        // our own reading end is still open, so it cannot raise SIGPIPE either.
+        if (input.size() <= 4096) {
+            const ssize_t written = write(ends[1], input.data(), input.size());
+            (void)written;
+        }
+    }
+    close(ends[1]);
+    close(ends[0]);
+}
+
+void wipe(std::string &secret)
+{
+    volatile char *bytes = secret.empty() ? nullptr : &secret[0];
+    for (std::size_t i = 0; i < secret.size(); ++i) bytes[i] = 0;
+    secret.clear();
+}
+
 void reap_background()
 {
     std::vector<pid_t> &list = children();

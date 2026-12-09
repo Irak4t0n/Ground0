@@ -32,4 +32,14 @@ std::vector<std::string> app_keys(const std::string &name, const std::string &ex
 // True when one of `keys` is in the comma separated `list`.
 bool listed(const std::vector<std::string> &keys, const std::string &list);
 
+// Store apps that drive the LoRa cap themselves, so MeshZero has to be stopped
+// while one is open (each refuses to start, or finds no radio, otherwise). The
+// "radio_free" setting replaces this list; an app not on it can say so itself
+// with X-Ground0-Radio=free. Checked against every package in the Store on
+// 2026-12-09: listed are the apps whose main job needs the cap, not the ones
+// that can also use it.
+inline constexpr char kFreeRadioApps[] =
+    "lora-tunnel,quartermaster,camillia-launch,camillia,cap-lora-1262,pocket-lorascan,octet,meshterm,"
+    "cardmesh,aprszero,plai,meshcore-zero,lora_decoder";
+
 } // namespace ground0

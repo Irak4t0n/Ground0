@@ -91,6 +91,33 @@ int main()
     is("renamed program, same desktop file",
        yes(listed(app_keys("Marauder CZ", "/usr/bin/marauder2", "marauder_cardputerzero"), "marauder,marauder_cardputerzero")), "yes");
 
+    // The built-in list of apps that need the radio to themselves, against the
+    // Store's own entries for them (file name, Name, Exec as packaged).
+    struct StoreApp { const char *id, *name, *exec; bool free; };
+    const StoreApp store[] = {
+        {"cardmesh", "CardMesh", "/usr/bin/cardmesh", true},
+        {"aprszero", "APRSZero", "/usr/bin/aprszero", true},
+        {"plai", "Plai", "/usr/bin/plai", true},
+        {"meshcore-zero", "MeshCore", "/usr/share/APPLaunch/bin/meshcore-zero", true},
+        {"lora_decoder", "LoRaDecoder", "/usr/bin/lora_decoder", true},
+        {"lora-tunnel", "LORA Tunnel", "/usr/share/APPLaunch/bin/lora-tunnel", true},
+        {"quartermaster", "Quartermaster", "/usr/share/APPLaunch/bin/quartermaster", true},
+        {"camillia", "Camillia", "/usr/share/APPLaunch/bin/camillia-launch", true},
+        {"pocket-lorascan", "LoRa Scanner", "/usr/share/APPLaunch/bin/pocket-lorascan", true},
+        {"octet", "Octet", "/usr/share/APPLaunch/bin/octet", true},
+        {"meshterm", "MeshTerm", "/usr/share/APPLaunch/bin/meshterm", true},
+        // MeshZero itself, the MeshCore companion (it keeps the radio in the background)
+        // and tools that can do without the cap are left to the M key.
+        {"meshzero", "MeshZero", "/usr/bin/meshzero", false},
+        {"meshcore-companion", "MeshCore for M5 CardputerZero", "/usr/share/APPLaunch/bin/meshcore-companion-gui", false},
+        {"radio_swiss", "RadioSwiss", "/usr/bin/radio_swiss", false},
+        {"igate_aprs", "IGateAPRS", "/usr/bin/igate_aprs", false},
+        {"1999online", "1999 Online", "/usr/bin/1999online", false},
+    };
+    for (const StoreApp &app : store)
+        is((std::string("radio to itself: ") + app.name).c_str(),
+           yes(listed(app_keys(app.name, app.exec, app.id), kFreeRadioApps)), app.free ? "yes" : "no");
+
     if (std::system((std::string("rm -rf ") + folder).c_str()) != 0) std::printf("could not remove the test folder\n");
     if (fails) {
         std::printf("apps: %d of %d checks FAILED\n", fails, checks);
