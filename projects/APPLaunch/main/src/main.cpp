@@ -6,6 +6,7 @@
 
 #include "cp0_lvgl_app_runner.hpp"
 #include "sample_log.h"
+#include "ui/ground0_crash.hpp"
 #include "ui/launcher_media_controls.h"
 #include "ui/ui.h"
 #include "ui/ui_screensaver.h"
@@ -22,6 +23,7 @@
 
 int main(void)
 {
+    ground0::record_crashes();
     Cp0LvglRunOptions options;
     options.wake_on_keyboard_input = true;
     options.after_resource_init = []() {

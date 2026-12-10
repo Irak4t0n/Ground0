@@ -22,6 +22,20 @@ if [ "$1" = configure ]; then
     # Power saving off takes effect the next time Wi-Fi connects; nothing is
     # disconnected here, so an install over SSH is not cut off.
     nmcli general reload conf >/dev/null 2>&1 || true
+    # Steadier internet radio in MeshAmp: one include line in mpv's system-wide
+    # config. The included profile applies only to the player MeshAmp starts.
+    line="include=/usr/share/ground0/mpv-meshamp.conf"
+    if ! grep -qsF "$line" /etc/mpv/mpv.conf; then
+        mkdir -p /etc/mpv
+        printf '%s\n' "# Added by the ground0 package (removed with it)." "$line" >> /etc/mpv/mpv.conf
+    fi
+    # A newer MonsterMesh daemon takes over from a running one.
+    for dir in /run/user/*; do
+        uid=${dir##*/}
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        name=$(id -nu "$uid" 2>/dev/null) || continue
+        systemctl --user --machine="$name@.host" try-restart ground0-monstermesh.service 2>/dev/null || true
+    done
     # The launcher is not restarted here: it may be the program running this install.
     echo "Ground0 is installed. It takes over at the next boot, or now with: ground0 on"
 fi

@@ -1,17 +1,35 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# MonsterMesh daemon for the Cardputer.
+# MonsterMesh daemon for the Cardputer Zero. Run by ground0-monstermesh.service.
 #   LoRa cap on and MeshZero running -> through the radio (LoRa when in range);
 #                                       the node itself also links the MonsterMesh
 #                                       channel to the MonsterMesh MQTT broker.
 #   otherwise                        -> straight to the MQTT broker over the internet.
 # The mode is checked every 15 s and the daemon is restarted in the other mode
 # when the cap goes on or off, or the radio is handed to another app.
-BIN=/opt/monstermesh/bin
-STATE=/var/lib/monstermesh
-PY=$BIN/.venv/bin/python3
+BIN=${MM_BIN:-/usr/lib/ground0/monstermesh}
+STATE=${MM_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/monstermesh}
+export MM_STATE="$STATE"
+# The helpers use the system's Python libraries (python3-meshtastic,
+# python3-paho-mqtt, python3-cryptography). MM_VENV points at a venv instead.
+PY=python3
+if [ -n "$MM_VENV" ] && [ -x "$MM_VENV/bin/python3" ]; then
+    PY="$MM_VENV/bin/python3"
+    PATH="$MM_VENV/bin:$PATH"; export PATH        # the daemon starts its relay with "python3"
+fi
+mkdir -p "$STATE/saves"
+# A device set up by hand before the package existed kept its state here.
+OLD=/var/lib/monstermesh
+if [ -d "$OLD" ] && [ ! -e "$STATE/moved-from-var" ]; then
+    for f in channel-ok node-mqtt-ok node-id; do
+        [ -e "$OLD/$f" ] && [ ! -e "$STATE/$f" ] && cp -p "$OLD/$f" "$STATE/$f"
+    done
+    cp -pn "$OLD"/saves/* "$STATE/saves/" 2>/dev/null
+    : > "$STATE/moved-from-var"
+fi
+
 mode() {
-    if systemctl is-active --quiet meshzero && meshzerod hw present >/dev/null 2>&1; then echo lora; else echo mqtt; fi
+    if systemctl is-active --quiet meshzero 2>/dev/null && meshzerod hw present >/dev/null 2>&1; then echo lora; else echo mqtt; fi
 }
 
 M0=$(mode)

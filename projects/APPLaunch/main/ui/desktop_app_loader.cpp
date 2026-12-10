@@ -240,6 +240,9 @@ void launcher_append_desktop_apps(std::list<app> &apps)
             } catch (...) {
                 enabled = true;
             }
+            if (enabled && appended >= LAUNCHER_MAX_DESKTOP_APPS)
+                std::fprintf(stderr, "applications_load: app limit (%zu) reached, NOT SHOWN: %s\n",
+                             LAUNCHER_MAX_DESKTOP_APPS, candidate.entry.name.c_str());
             if (!enabled || appended >= LAUNCHER_MAX_DESKTOP_APPS) continue;
 
             apps.emplace_back(candidate.entry.name, candidate.icon_path, candidate.entry.exec,

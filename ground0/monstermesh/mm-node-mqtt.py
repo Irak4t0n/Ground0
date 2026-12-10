@@ -1,4 +1,4 @@
-#!/opt/monstermesh/bin/.venv/bin/python3
+#!/usr/bin/python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Point the radio node's own MQTT link at the MonsterMesh broker, so the
 MonsterMesh channel travels over the internet as well as LoRa while the cap is
@@ -23,7 +23,9 @@ for _ in range(30):
     time.sleep(0.5)
 num = iface.myInfo.my_node_num
 try:
-    with open("/var/lib/monstermesh/node-id", "w") as f: f.write("0x%08x\n" % num)
+    state_dir = os.environ.get("MM_STATE") or os.path.expanduser("~/.local/state/monstermesh")
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "node-id"), "w") as f: f.write("0x%08x\n" % num)
 except OSError as e:
     print("[node-mqtt] could not record node id:", e)
 m = node.moduleConfig.mqtt

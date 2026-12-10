@@ -2,6 +2,12 @@
 set -e
 if [ "$1" = remove ] || [ "$1" = purge ] || [ "$1" = abort-install ]; then
     rm -f /etc/ground0/wifi-follow
+    if [ -f /etc/mpv/mpv.conf ]; then
+        sed -i -e '/^# Added by the ground0 package (removed with it)\.$/d' \
+               -e '\|^include=/usr/share/ground0/mpv-meshamp\.conf$|d' /etc/mpv/mpv.conf
+        [ -s /etc/mpv/mpv.conf ] || rm -f /etc/mpv/mpv.conf
+        rmdir /etc/mpv 2>/dev/null || true
+    fi
     nmcli connection delete id ground0-dongle >/dev/null 2>&1 || true
     systemctl daemon-reload 2>/dev/null || true
     nmcli general reload conf >/dev/null 2>&1 || true     # power saving back to the system default

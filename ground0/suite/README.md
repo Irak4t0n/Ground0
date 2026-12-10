@@ -29,14 +29,16 @@ His sources are used unchanged. Fetch them with:
 
 ## Licence
 
-1999 Online and the MonsterMesh engine are GPL-3.0. A launcher built with them
-compiled in is therefore distributed under **GPL-3.0-or-later** as a whole
-(see `COPYING`). Ground0's own files keep their MIT notices and can still be
-used under MIT in a build without the suite (`GROUND0_SUITE=0`).
+1999 Online and the MonsterMesh engine are GPL-3.0, and the launcher already
+links tree.hh (GPL-3.0-only). A launcher built with them compiled in is
+therefore distributed under the **GNU GPL version 3** as a whole (see
+`COPYING`; the package installs it and the notices under
+`/usr/share/doc/ground0/`). Ground0's own files keep their MIT notices and can
+still be used under MIT in a build without the suite (`GROUND0_SUITE=0`).
 
 ## Status
 
-First cut. Built and exercised in the simulator and on one Cardputer Zero.
-Not yet in the `.deb`: the tile icons, his fonts and the MonsterMesh daemon
-(see `../monstermesh/`). His screens keep their own skin when Ground0 is on a
-theme his table does not have.
+Built and exercised in the simulator and on one Cardputer Zero. The `.deb`
+carries the tile icons, the MeshAmp buffering and the MonsterMesh daemon (see
+`../monstermesh/`). His screens use a system font (`fonts-dejavu-core`) and
+keep their own skin when Ground0 is on a theme his table does not have.

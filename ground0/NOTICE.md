@@ -11,6 +11,9 @@ The launcher's settings pages use **tree.hh** by Kasper Peeters, which is licens
 
 Other components linked into the binary: LVGL (MIT), LodePNG (zlib), eventpp (Apache-2.0), sigslot (MIT), miniaudio (Unlicense or MIT-0). Linked from the system at run time: FreeType (FTL), libcurl, GLib (LGPL-2.1-or-later), libinput and xkbcommon (MIT). SimpleBLE (BUSL-1.1) is present in the SDK download cache but is **not** compiled or linked into the launcher.
 
+## 1999 Online and MonsterMesh, built in
+On the `merge-1999` branch the launcher is compiled together with [1999 Online](https://github.com/GoatsAndMonkeys/1999-online) and the engine of [MonsterMesh](https://github.com/GoatsAndMonkeys/monster_mesh), both by GoatsAndMonkeys (GPL-3.0), from the pinned submodules under `ground0/suite/`. The package also carries his MonsterMesh daemon and helper scripts under `/usr/lib/ground0/monstermesh/`. The combined program is distributed under the GNU GPL version 3; the text is installed as `/usr/share/doc/ground0/licenses/GPL-3.0.txt`.
+
 ## Themes from 1999 Online
 The fourteen classic desktop skins are adapted from the skin table of [1999 Online](https://github.com/GoatsAndMonkeys/1999-online) by GoatsAndMonkeys (GPL-3.0), used with the author's permission.
 

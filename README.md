@@ -1,5 +1,7 @@
 # Ground0
 
+[![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/Mvbhvd7C9n)
+
 A replacement home screen for the M5Stack **Cardputer Zero**. It runs on the stock launcher's codebase ([CardputerZero/launcher](https://github.com/CardputerZero/launcher), C++ and LVGL 9.5) and swaps the three-icon carousel for a home screen you can drive from the keyboard without scrolling for a minute to find an app.
 
 ![Home screen, list view](ground0/docs/home.png)
@@ -14,7 +16,7 @@ On the device ([video](ground0/docs/demo-device.mp4)):
 - **Search.** Press `Space` and type. Results cover every app plus commands (switch the radio, start the HDMI desktop, pick a theme by name).
 - **Lists.** Favourites, all apps, recents, updates, and one list per store category (Security, Radio & Comms, Hardware & IoT ...). `Tab` cycles.
 - **Updates built in.** Apps with a newer store version get a dot. Update one app, or all of them, without leaving the home screen. Uses the 0Hero update engine when it is installed.
-- **Radio switch.** One LoRa cap, several programs that want it. A status-bar chip shows whether MeshZero holds the radio (`MESH`) or it is free for apps (`FREE`). Apps that drive the radio themselves stop MeshZero when they open and hand it back when they close.
+- **Radio switch.** One LoRa cap, several programs that want it. A status-bar chip shows whether MeshZero holds the radio (`MESH`) or it is free for apps (`FREE`). Apps that drive the radio themselves stop MeshZero when they open and hand it back when they close. From 0.2.18 that includes five more apps from the Store: CardMesh, APRSZero, Plai, MeshCore and LoRaDecoder.
 - **Quick panel.** `Q` opens switches for the radio, the HDMI desktop, the keyboard handover to that desktop, lean boot, Wi-Fi and the Wi-Fi dongle.
 - **Wi-Fi follows a USB dongle.** Plug a USB Wi-Fi adapter in (USB switch on Host). Ground0 tests it beside the built-in radio for about a minute, then moves the network you are on over to it, with the same settings and address, and disconnects the built-in radio. Unplug it, or let an app take it over (monitor mode, an access point), and the built-in radio reconnects by itself; when the app gives it back, the adapter is tested and used again.
 - **Wi-Fi comes back by itself.** If Wi-Fi is on but has been on no network for about a minute, Ground0 joins your saved network again. NetworkManager gives a network up after one failed handshake (it takes that as a wrong password), which on a mesh with several access points under one name happens now and then; before this you had to reconnect by hand. Wi-Fi power saving is also switched off, which makes those failed handshakes rarer.
@@ -54,12 +56,18 @@ In the Updates list `Enter` updates the selected app and `A` updates all.
 
 ## Install
 
-Download the `.deb` from the releases page and install it on the device:
+Run this on the device itself (its own keyboard, or SSH), with Wi-Fi connected. It downloads the package and installs it:
 
 ```
-sudo apt install ./ground0_<version>_arm64.deb
+cd ~
+wget -N https://github.com/Irak4t0n/Ground0/releases/latest/download/ground0_arm64.deb
+sudo apt install ./ground0_arm64.deb
 ground0 on
 ```
+
+Then reboot once. These lines always fetch the newest release, so run the same lines again to update. Every version, with its notes, is on the [releases page](https://github.com/Irak4t0n/Ground0/releases). If you downloaded the `.deb` on another computer, copy it to the device first (SD card or `scp`) and run `sudo apt install` from the folder it is in.
+
+Stuck on the install, or something not working? Ask in #help-desk on the [Chromeshore Signal Discord](https://discord.gg/Mvbhvd7C9n).
 
 Ground0 takes the stock launcher's place in `APPLaunch.service`. The stock launcher is kept beside it (moved aside with `dpkg-divert`, so it still receives its own package updates).
 
@@ -69,8 +77,11 @@ Ground0 takes the stock launcher's place in `APPLaunch.service`. The stock launc
 | `ground0 on` | Run Ground0 |
 | `ground0 status` | Show which one is running |
 | `sudo apt remove ground0` | Remove Ground0 and restore the stock launcher |
+| `ground0 console` | Show whether the console behind the launcher is held (see below) |
 
 If Ground0 crashes five times within a minute, the stock launcher starts instead until the next boot or `ground0 on`.
+
+**The console behind the launcher.** The Cardputer Zero logs its first console (tty1) in by itself, and that login shell sits behind the launcher. With no desktop running at boot (Lean boot), tty1 is the console the keyboard types into, so everything typed in the launcher or in an app was also typed into that shell, and Enter ran it. From 0.2.13 Ground0 holds that console instead: the login session stays, the keyboard input is thrown away. It applies from the first boot after installing. For a shell use SSH or another console (`Ctrl+Alt+F2`). `ground0 console shell` hands tty1 back as a normal shell; `ground0 console hold` holds it again. A console that asks for a password, and a device that boots into the desktop, are left alone.
 
 The package adds a sudo rule file (`/etc/sudoers.d/ground0`) so the switches work without a password. It allows members of the `sudo` group to start and stop `meshzero.service`, to enable and disable `lightdm.service`, and to run Ground0's own Wi-Fi helper (`/usr/lib/ground0/ground0-wifi`) with its fixed commands. Nothing else.
 
@@ -127,9 +138,21 @@ An app can say what it needs in its own `.desktop` file, and Ground0 then does t
 ### Living beside the stock launcher
 
 - The stock launcher package (`applaunch`) stays installed and keeps updating. Its program is kept as `M5CardputerZero-APPLaunch.stock`; an update to it lands there and does not replace Ground0.
-- If Ground0 cannot start five times within a minute (for example after a system update removed something it needs), the stock launcher starts in its place until the next boot or `ground0 on`.
+- If Ground0 dies right after starting five times in a row (for example after a system update removed something it needs), the stock launcher starts in its place until the next boot or `ground0 on`. Restarts that are further apart, such as updates that restart the home screen, do not count.
+- If Ground0 ever crashes, it notes where in `~/.cache/ground0/crash.log` before the system restarts it. `ground0 status` says when there is something in that file; attach it to a bug report.
+- From 0.2.16 the home screen no longer dies now and then two seconds after it starts. The cause was in the launcher code Ground0 is built on: the start-up sound reported back to the screen from another thread without taking the screen's lock (`projects/APPLaunch/main/lvgl/lv_async.c` has the details and the fix).
+- 0.2.16 also fixes a second, rarer way to die at start, from the same underlying code: the thread that loads the system sounds was started before the sound player had finished setting itself up (`ext_components/cp0_lvgl/src/cp0/cp0_audio_system_sound_player.cpp`).
+- From 0.2.16 an app whose icon is a very large picture gets the generic icon instead of stalling the home screen: a 6000 x 6000 PNG can be a 150 KB file, yet it unpacks to 144 MB of pixels and opening it takes about twice that. Pictures up to about 1024 x 1024 are shown as before.
+- From 0.2.16 a failed internal check in the screen library ends the launcher, so it is started again within seconds and `~/.cache/ground0/crash.log` says where. Before, the screen froze until the power was cut (`projects/APPLaunch/main/lvgl/ground0_lv_assert.h`).
 - App icons Ground0 cannot read are shown as the launcher's generic icon.
 - Categories and update marks follow the Store: they refresh when an app is installed, removed or updated, and when you come back from an app.
+- From 0.2.14 the Updates list goes by what is really installed (the system's package database), not by the Store's own note of it, so an app that did update no longer stays in the list. An update runs apart from the home screen, so a package that restarts the home screen while installing no longer cuts its own install short; and an install that was cut short (power lost, for example) is finished the next time Ground0 starts.
+- From 0.2.15 an update is checked after it installs ("Updated" means the new version is really there), only one update runs at a time, and the time limit is on silence rather than on the whole run, so updating many apps in one go is not cut off.
+- From 0.2.17 the Updates list and the updater decide from the same facts, so an app can no longer sit in the list while the updater answers "nothing to update". Both go by the Store's own catalog (what the Store can install; Ground0's copy of the public catalog only tells it when to have the Store look again), and both find an app's installed version through the package that owns its launcher entry when the Store's record does not name the package. When the updater does find nothing to do, the list is rebuilt there and then.
+- From 0.2.18 an account where `sudo` asks for a password can update from the home screen too: Ground0 asks for the password (three tries, Esc cancels) and hands it to `sudo` once. It is passed through pipes only, never written to a file, a command line or the environment; `sudo` remembers it for the one process doing the update and is told to forget it when the update ends. Accounts where `sudo` does not ask, such as the Cardputer Zero's default one, see no change.
+- From 0.2.18 the background work behind the home screen is much lighter. Building the list of categories and updates took about 1.2 seconds and 50 MB of memory on a Cardputer Zero with 150 apps; it now takes about half a second and 18 MB. The check for an interrupted install at every start went from about 1.1 seconds to a quarter of a second. What changed: the answers worked out from the two catalogs and from `dpkg` are kept next to the index and used again only while the file they came from is unchanged (which file, its size and its time are compared every time, and nothing is kept for a file written in the last two seconds); versions are ordered by Ground0 itself, by `dpkg`'s rules; and the helper starts without the parts of Python it does not use.
+- 0.2.18 also stops hiding an update whose version differs only in a word after the numbers (`0.1.2-m5stack1` to `0.1.2-m5stack2`, or `1.0` to `1.0a`). Those were taken for two spellings of one version, which is meant for cases like `1.0` and `1.0.0`.
+- From 0.2.18 the categories and updates work whatever text encoding the system is set to. On a system set to an older East Asian encoding (EUC-JP, Big5, GB2312, EUC-KR) the list could not be built at all, and under GB18030 it showed no updates and put most apps under "Other". UTF-8 systems, the usual case, were never affected.
 - Commands Ground0 reads from (`systemctl`, `nmcli`) are run in English, so a system set to another language behaves the same.
 
 ## Build
@@ -145,7 +168,9 @@ scons -j8
 export CardputerZero=y CONFIG_REPO_AUTOMATION=y
 scons -j8
 # package
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.11
+# with the MonsterMesh daemon (this branch): build it, then pass it as the fourth argument
+../../ground0/monstermesh/build-mmd.sh mmd-build
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.3.0~pre1 . mmd-build/mmd
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```
@@ -174,5 +199,6 @@ GoatsAndMonkeys' [1999 Online](https://github.com/GoatsAndMonkeys/1999-online) i
 into the home screen on this branch: a 1999 Online tab, Buddy List, Mesh Space, MeshAmp,
 MonsterMesh and Mailbox as built-in screens, and the number row (`1`-`0`) to open them
 from anywhere. See [`ground0/suite/`](ground0/suite/README.md) for how it is put together
-and the licence of the combined build (GPL-3.0-or-later), and
-[`ground0/monstermesh/`](ground0/monstermesh/README.md) for the MonsterMesh daemon.
+and the licence of the combined build (GNU GPL version 3), and
+[`ground0/monstermesh/`](ground0/monstermesh/README.md) for the MonsterMesh daemon, which the
+package installs switched off (`ground0 monstermesh on`).

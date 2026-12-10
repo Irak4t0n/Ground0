@@ -2,10 +2,12 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Ground0
 Source: https://github.com/Irak4t0n/Ground0
 Comment:
- The compiled launcher in this package links tree.hh (GPL-3.0-only), so the
- binary is distributed under the GNU General Public License version 3. The
+ The compiled launcher in this package contains 1999 Online and the MonsterMesh
+ game engine by GoatsAndMonkeys (GPL-3.0) and links tree.hh (GPL-3.0-only), so
+ the binary is distributed under the GNU General Public License version 3. The
  complete corresponding source is the repository above at the tag matching
- this package's version. Source files keep the licences listed below.
+ this package's version, with its two submodules (ground0/suite/1999-online and
+ ground0/suite/monster_mesh). Source files keep the licences listed below.
  Full licence texts are in /usr/share/doc/ground0/licenses/.
 
 Files: *
@@ -16,15 +18,40 @@ License: MIT
 Files: usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
 Copyright: 2026 M5Stack Technology CO LTD
            2026 Irak4t0n
+           2026 GoatsAndMonkeys (1999 Online, MonsterMesh)
            2001-2024 Kasper Peeters (tree.hh)
            LVGL Kft (LVGL), Lode Vandevenne (LodePNG), Wang Qi (eventpp),
            Pierre-Antoine Lacaze (sigslot), David Reid (miniaudio)
 License: GPL-3
 Comment:
- Combined work. Components: MIT (M5Stack launcher, Ground0, LVGL, sigslot),
+ Combined work. Components: GPL-3.0 (1999 Online and the MonsterMesh engine by
+ GoatsAndMonkeys, built in from the two submodules; Ground0's host code for
+ them is GPL-3.0-or-later), MIT (M5Stack launcher, Ground0, LVGL, sigslot),
  zlib (LodePNG), Apache-2.0 (eventpp), Unlicense or MIT-0 (miniaudio),
  GPL-3.0-only (tree.hh). The fourteen classic skins are adapted from 1999
- Online by GoatsAndMonkeys (GPL-3.0), used with the author's permission.
+ Online, used with the author's permission.
+
+Files: usr/lib/ground0/monstermesh/mmd
+       usr/lib/ground0/monstermesh/mesh_relay.py
+       usr/lib/ground0/monstermesh/mqtt_relay.py
+       usr/lib/ground0/monstermesh/setup_mm_channel.py
+       usr/lib/ground0/monstermesh/mesh_relay_tcp.py
+Copyright: 2026 GoatsAndMonkeys
+License: GPL-3
+Comment:
+ The MonsterMesh daemon and its helpers, from github.com/GoatsAndMonkeys/monster_mesh
+ and github.com/GoatsAndMonkeys/1999-online. setup_mm_channel.py carries one
+ change (the node keeps its own name unless MM_SET_OWNER=1); the patch is
+ ground0/monstermesh/setup_mm_channel-keep-name.patch in the source.
+
+Files: usr/lib/ground0/monstermesh/mm-run
+       usr/lib/ground0/monstermesh/mm-node-mqtt.py
+       usr/lib/ground0/monstermesh/mm-mqtt-tls.py
+       usr/lib/systemd/user/ground0-monstermesh.service
+       usr/lib/systemd/user/ground0-mm-mqtt-tls.service
+       usr/share/ground0/mpv-meshamp.conf
+Copyright: 2026 Irak4t0n
+License: GPL-3+
 
 Files: usr/share/ground0/fonts/*
 Copyright: The VT323, Press Start 2P, Chakra Petch, Orbitron, Share Tech Mono
@@ -54,7 +81,12 @@ License: MIT
 License: GPL-3
  On Debian systems the full text of the GNU General Public License version 3
  is in /usr/share/common-licenses/GPL-3. A copy is also installed as
- /usr/share/doc/ground0/licenses/tree.hh-GPL-3.0-only.txt.
+ /usr/share/doc/ground0/licenses/GPL-3.0.txt.
+
+License: GPL-3+
+ GNU General Public License version 3 or, at your option, any later version.
+ The full text of version 3 is in /usr/share/common-licenses/GPL-3 and in
+ /usr/share/doc/ground0/licenses/GPL-3.0.txt.
 
 License: OFL-1.1
  SIL Open Font License 1.1. The full text is installed beside each font in

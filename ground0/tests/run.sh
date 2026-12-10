@@ -12,4 +12,6 @@ ${CXX:-g++} -std=c++17 -Wall -Wextra -I"$UI" "$HERE/test_apps.cpp" "$UI/ground0_
 "$OUT/test_apps"
 "$OUT/test_settings"
 sh "$HERE/test-wifi-helper.sh"
+sh "$HERE/test-console.sh"
+sh "$HERE/test-run.sh"
 python3 "$HERE/test_helper.py"

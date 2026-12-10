@@ -17,34 +17,70 @@ not know fall back to their .desktop Categories, then to "Other".
 Updates are applied by 0Hero's engine (zerohero_core), so the Store's own
 transaction flow is used; without 0Hero installed, "apply" reports that.
 
+Where sudo asks for a password, "apply" writes "ASK password" to the update log
+and stops; the launcher asks for it and runs "apply --password-stdin UUID...",
+with the password as the first line of standard input. It is never put on a
+command line, in a file or in the environment.
+
 "apply" and "heal" hand themselves to a systemd unit of their own. An update
 runs underneath the launcher, and some packages restart the launcher from
 their install script; systemd would then kill the install together with the
 launcher and leave the package half set up and the Store locked. In its own
 unit the work carries on whatever happens to the launcher.
 """
-import glob
+import fcntl
+import functools
 import json
 import os
 import re
-import shutil
-import subprocess
+import stat
 import sys
 import time
+
+
+class _Later:
+    """A standard module that is loaded when it is first used. On a Cardputer Zero
+    loading subprocess, shutil and threading takes about a tenth of a second, and
+    most runs of this helper (the list is up to date, nothing needs healing) end
+    without starting a program or a thread."""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, attribute):
+        module = __import__(self._name)
+        globals()[self._name] = module          # the real one from now on
+        return getattr(module, attribute)
+
+
+subprocess = _Later("subprocess")
+shutil = _Later("shutil")
+threading = _Later("threading")
 
 HOME = os.path.expanduser("~")
 CACHE = os.environ.get("GROUND0_CACHE_DIR") or os.path.join(HOME, ".cache", "ground0")
 INDEX = os.path.join(CACHE, "index.tsv")
 REGISTRY_CACHE = os.path.join(CACHE, "registry.json")
 LOG = os.path.join(CACHE, "update.log")
+LOCK = os.path.join(CACHE, "update.lock")
+CATALOG_LOCK = os.path.join(CACHE, "catalog.lock")   # held while the Store refreshes its catalog
+VERSION = re.compile(r"(\d+:)?\d[A-Za-z0-9.+~-]*")       # what dpkg takes as a version
 HEAL_LOG = os.path.join(CACHE, "heal.log")
 HEAL_STAMP = os.path.join(CACHE, "heal.stamp")
 HEAL_EVERY = 120      # seconds; a healed package may restart the launcher, which asks again
+HEAL_TRIES = 3        # a package that still will not finish after this many starts is left alone
 STORE_STATE = os.environ.get("GROUND0_STORE_STATE") or os.path.join(HOME, ".local", "share", "cardputerzero-appstore")
 APPS_DIR = os.environ.get("GROUND0_APPS_DIR", "/usr/share/APPLaunch/applications")
 REGISTRY_URL = "https://cardputerzero.github.io/generated/registry.json"
 REGISTRY_MAX_AGE = 6 * 3600
-ZEROHERO_DIR = "/usr/share/APPLaunch/apps/zerohero"
+STORE_BIN = os.environ.get("GROUND0_STORE_BIN") or "/usr/share/APPLaunch/bin/M5CardputerZero-AppStore"
+STORE_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "cardputerzero-appstore")
+ZEROHERO_DIR = os.environ.get("GROUND0_ZEROHERO_DIR") or "/usr/share/APPLaunch/apps/zerohero"
+
+# How this helper starts itself again. -S: without Python's site set-up, which this
+# file and 0Hero's engine do not use (standard library only) and which costs about
+# 50 ms on a Cardputer Zero every time.
+PYTHON = [sys.executable or "python3", "-S"]
 
 DESKTOP_CATEGORY = [  # first match wins
     ("Game", "Games"), ("Emulator", "Emulators"), ("AudioVideo", "Media"), ("Audio", "Media"),
@@ -65,16 +101,98 @@ def vtuple(v):
     return tuple(parts)
 
 
-def dpkg_versions(packages):
-    """{package: version} for the packages dpkg has fully installed."""
-    packages = sorted({p for p in packages if p})
-    if not packages:
-        return {}
+# ---- answers that are kept until the file they came from changes ----------------
+#
+# Building the index means reading two large catalogs (megabytes of JSON of which a
+# few fields per app are used) and asking dpkg twice. On a Cardputer Zero that was
+# most of the second it took, and tens of megabytes of memory on a device with
+# 350. Each answer is therefore kept next to the index, together with a stamp of
+# the file it was worked out from (which file, its size, when it was written), and
+# used again only while that stamp is the same. Nothing is ever assumed to be
+# unchanged: the stamp is looked at every time.
+#
+# A file written a moment ago is not trusted that far. File times move in steps of
+# a few milliseconds, so two writes of the same size in quick succession could
+# carry the same stamp; an answer is kept only for a file that has been left alone
+# for SETTLE seconds, and any later write then carries a later time.
+KEPT = 1                  # raise when what is kept changes shape
+SETTLE = 2.0
+
+
+def stamp_of(*paths):
+    """A stamp that changes whenever one of those files or folders does; None when
+    one is missing or was written within the last SETTLE seconds."""
+    stamp = [KEPT]
+    try:
+        for path in paths:
+            found = os.stat(path)
+            if abs(time.time() - found.st_mtime) < SETTLE:
+                return None
+            stamp += [found.st_ino, found.st_size, found.st_mtime_ns]
+    except OSError:
+        return None
+    return stamp
+
+
+def kept(name, stamp):
+    """What was kept under `name` for exactly this stamp, else None."""
+    if stamp is None:
+        return None
+    try:
+        with open(os.path.join(CACHE, name), encoding="utf-8") as source:
+            data = json.load(source)
+    except (OSError, ValueError):
+        return None
+    return data.get("value") if isinstance(data, dict) and data.get("stamp") == stamp else None
+
+
+def keep(name, stamp, value):
+    """Keep `value` under `name` for this stamp. Never an error: it is only a saving."""
+    if stamp is None:
+        return
+    path = os.path.join(CACHE, name)
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(path + ".part", "w", encoding="utf-8") as out:
+            json.dump({"stamp": stamp, "value": value}, out)
+        os.replace(path + ".part", path)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+DPKG_DIR = "/var/lib/dpkg"
+_dpkg = {"stamp": None, "versions": {}, "owners": {}}
+
+
+def dpkg_stamp():
+    """The state of dpkg's records: its list of packages, its notes of work under way
+    and its lists of files. None while they are changing or cannot be seen."""
+    return stamp_of(os.path.join(DPKG_DIR, "status"), os.path.join(DPKG_DIR, "updates"), os.path.join(DPKG_DIR, "info"))
+
+
+def dpkg_known():
+    """What has been learned from dpkg since its records last changed: {"versions":
+    {package: version, "" if not installed}, "owners": {path: package, "" if none}}.
+    None while its records are changing, so that nothing is taken from memory then."""
+    stamp = dpkg_stamp()
+    if stamp is None:
+        return None
+    if _dpkg["stamp"] != stamp:
+        value = kept("dpkg.json", stamp)
+        good = (isinstance(value, dict) and all(
+            isinstance(value.get(part), dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value[part].items())
+            for part in ("versions", "owners")))
+        _dpkg.update(stamp=stamp, versions=dict(value["versions"]) if good else {}, owners=dict(value["owners"]) if good else {})
+    return _dpkg
+
+
+def ask_dpkg_versions(packages):
+    """{package: version} straight from dpkg; None when it could not be asked."""
     try:
         r = subprocess.run(["dpkg-query", "-W", "-f=${Package}\\t${Version}\\t${db:Status-Abbrev}\\n"] + packages,
                            capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
-        return {}
+        return None
     found = {}
     for line in r.stdout.splitlines():
         name, _, rest = line.partition("\t")
@@ -84,21 +202,119 @@ def dpkg_versions(packages):
     return found
 
 
+def ask_dpkg_owners(paths):
+    """{path: package} straight from dpkg; None when it could not be asked."""
+    try:
+        r = subprocess.run(["dpkg-query", "-S"] + paths, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = {}
+    for line in r.stdout.splitlines():
+        owner, _, path = line.partition(": ")
+        if path in paths and re.fullmatch(r"[a-z0-9][a-z0-9+.\-]*(:[a-z0-9\-]+)?", owner):
+            found[path] = owner.split(":")[0]
+    return found
+
+
+def _dpkg_answers(part, wanted, ask):
+    wanted = sorted({w for w in wanted if w})
+    if not wanted:
+        return {}
+    known = dpkg_known()
+    if known is None:
+        return ask(wanted) or {}
+    stamp = known["stamp"]
+    missing = [w for w in wanted if w not in known[part]]
+    if missing:
+        answers = ask(missing)
+        still = dpkg_known()
+        if still is None or still["stamp"] != stamp:    # dpkg's records changed while it was asked:
+            return ask(wanted) or {}                    # nothing remembered counts, and nothing is kept
+        if answers is not None:
+            known[part].update({w: answers.get(w, "") for w in missing})
+            keep("dpkg.json", stamp, {"versions": known["versions"], "owners": known["owners"]})
+    return {w: known[part][w] for w in wanted if known[part].get(w)}
+
+
+def dpkg_versions(packages):
+    """{package: version} for the packages dpkg has fully installed."""
+    return _dpkg_answers("versions", packages, ask_dpkg_versions)
+
+
+def dpkg_owners(paths):
+    """{path: package} for the files dpkg installed, one package each."""
+    return _dpkg_answers("owners", paths, ask_dpkg_owners)
+
+
+def _order(c):
+    """Where dpkg sorts one character of a version: "~" before everything, even
+    the end of the text; then the end and digits; then letters; then the rest."""
+    if c == "~":
+        return -1
+    if c == "" or c in "0123456789":
+        return 0
+    return ord(c) if c.isascii() and c.isalpha() else ord(c) + 256
+
+
+def _compare_part(a, b):
+    """Compare two upstream versions or two revisions as dpkg does: stretches
+    without digits character by character, stretches of digits as numbers."""
+    i = j = 0
+    while i < len(a) or j < len(b):
+        while (i < len(a) and a[i] not in "0123456789") or (j < len(b) and b[j] not in "0123456789"):
+            x, y = _order(a[i:i + 1]), _order(b[j:j + 1])
+            if x != y:
+                return -1 if x < y else 1
+            i, j = i + 1, j + 1
+        start_a, start_b = i, j
+        while i < len(a) and a[i] in "0123456789":
+            i += 1
+        while j < len(b) and b[j] in "0123456789":
+            j += 1
+        x, y = int(a[start_a:i] or 0), int(b[start_b:j] or 0)
+        if x != y:
+            return -1 if x < y else 1
+    return 0
+
+
+def _version_parts(v):
+    """(epoch, upstream version, revision) of a Debian version."""
+    epoch, colon, rest = v.partition(":")
+    if not colon:
+        epoch, rest = "0", v
+    upstream, hyphen, revision = rest.rpartition("-")
+    return (int(epoch), upstream, revision) if hyphen else (int(epoch), rest, "")
+
+
+def _spelling(v):
+    """A version as its package file's name may spell it, so that one version
+    written two ways is never taken for an update: "2.0" for "2.0.0", and
+    "0.0.2.dev0" for "0.0.2~dev0" (DOOM Zero's file name against its catalog entry)."""
+    parts = v.replace("~", ".").split(".")
+    while parts and parts[-1] == "0":
+        parts.pop()
+    return parts
+
+
+@functools.lru_cache(maxsize=None)
 def newer(new, have):
     """True when version `new` is later than `have`, by dpkg's own rules ("0.0.2~dev0"
-    and "0.0.2.dev0" are not the same thing to dpkg, and it is dpkg that installs)."""
+    and "0.0.2.dev0" are not the same thing to dpkg, and it is dpkg that installs).
+
+    The rules are applied here, not by running `dpkg --compare-versions`: building
+    the list asked that once for every app with an update, about 30 ms each on a
+    Cardputer Zero. The tests hold this against dpkg itself."""
     new, have = str(new).strip(), str(have).strip()
     if not new or not have or new == have:
         return False
-    if vtuple(new) == vtuple(have):     # one version in two spellings ("2.0" and "2.0.0",
-        return False                    # "0.0.2~dev0" and "0.0.2.dev0"): never an update
-    try:
-        r = subprocess.run(["dpkg", "--compare-versions", new, "gt", have], capture_output=True, timeout=20)
-        if r.returncode in (0, 1) and not r.stderr.strip():
-            return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return vtuple(new) > vtuple(have)
+    if _spelling(new) == _spelling(have):
+        return False
+    if not (VERSION.fullmatch(new) and VERSION.fullmatch(have)):
+        return vtuple(new) > vtuple(have)       # not a version dpkg would accept: by its numbers
+    a, b = _version_parts(new), _version_parts(have)
+    if a[0] != b[0]:
+        return a[0] > b[0]
+    return (_compare_part(a[1], b[1]) or _compare_part(a[2], b[2])) > 0
 
 
 def record_package(meta):
@@ -111,8 +327,54 @@ def record_package(meta):
     return match.group(1) if match else ""
 
 
+def catalog_apps(data):
+    """The app records in a catalog file. It is somebody else's file and comes in
+    more than one shape: the public registry ({"apps": [...]}), the Store's own
+    copy ({"full": {"apps": [...]}, ...}), or a bare list. Anything else is
+    treated as "no catalog", never as an error."""
+    parts = [data.get("full"), data.get("index"), data] if isinstance(data, dict) else [data]
+    for part in parts:
+        apps = part.get("apps") if isinstance(part, dict) else part
+        if isinstance(apps, list):
+            apps = [a for a in apps if isinstance(a, dict)]
+            if apps:
+                return apps
+    return []
+
+
+SLIM = ("uuid", "version", "categories", "title")
+
+
+def slim(apps):
+    """The same catalog entries with only the fields Ground0 uses."""
+    out = []
+    for a in apps:
+        entry = {key: a[key] for key in SLIM if key in a}
+        download = a.get("download")
+        if isinstance(download, dict) and "package" in download:
+            entry["download"] = {"package": download["package"]}
+        out.append(entry)
+    return out
+
+
+def read_catalog(path):
+    """The app records in the catalog file at `path` (see catalog_apps), cut down to
+    what is used. Raises what reading or parsing it raises."""
+    stamp = stamp_of(path)
+    name = "slim-" + os.path.basename(path)
+    apps = kept(name, stamp)
+    if isinstance(apps, list) and all(isinstance(a, dict) for a in apps):
+        return apps
+    with open(path, encoding="utf-8", errors="replace") as source:
+        apps = slim(catalog_apps(json.load(source)))
+    if stamp is not None and stamp == stamp_of(path):
+        keep(name, stamp, apps)
+    return apps
+
+
 def registry(allow_fetch=True):
-    """The store catalog: fresh cache, else a download, else a stale cache, else nothing."""
+    """Ground0's own copy of the public catalog: fresh cache, else a download,
+    else a stale cache, else nothing."""
     try:
         fresh = time.time() - os.path.getmtime(REGISTRY_CACHE) < REGISTRY_MAX_AGE
     except OSError:
@@ -129,77 +391,185 @@ def registry(allow_fetch=True):
                 os.remove(tmp)
             except OSError:
                 pass
-    # The catalog is somebody else's file and may change shape: anything that
-    # is not a list of app records is treated as "no catalog", never as an error.
     try:
-        data = json.load(open(REGISTRY_CACHE))
+        return read_catalog(REGISTRY_CACHE)
     except Exception:
         return []
-    apps = data.get("apps", []) if isinstance(data, dict) else data
-    return [a for a in apps if isinstance(a, dict)] if isinstance(apps, list) else []
+
+
+def store_catalog_files():
+    """The Store's cached catalogs: registry-<server>.json, one per server it has used."""
+    try:
+        names = os.listdir(STORE_CACHE)
+    except OSError:
+        return []
+    return [os.path.join(STORE_CACHE, n) for n in names if n.startswith("registry-") and n.endswith(".json")]
+
+
+def store_catalog():
+    """The catalog the Store itself is using, or None when it has none yet.
+
+    The Store installs what its own catalog lists, and that catalog can differ
+    from the public one: it keeps a copy per server (Auto, Default, CN) and
+    refreshes it only when asked. The copy it refreshed last is the one it looks
+    apps up in."""
+    files = store_catalog_files()
+    try:
+        files.sort(key=os.path.getmtime, reverse=True)
+    except OSError:
+        return None
+    for path in files:
+        try:
+            apps = read_catalog(path)
+        except Exception:
+            continue
+        if apps:
+            return apps
+    return None
+
+
+def sync_store():
+    """Have the Store refresh its catalog, unless that was seen to in the last ten
+    minutes. Never while the Store, 0Hero or an update is at work."""
+    try:
+        if time.time() - os.path.getmtime(CATALOG_LOCK) < 600:
+            return
+    except OSError:
+        pass
+    if store_work_running():
+        return
+    with open(CATALOG_LOCK, "w") as lock:       # writing it also notes when this was last seen to
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            subprocess.run([STORE_BIN, "--sync"], timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+class Catalog:
+    """Look an installed app up in a catalog: by the Store's id, else by package name."""
+
+    def __init__(self, apps):
+        self.by_uuid, self.by_package = {}, {}
+        for a in apps or []:
+            if isinstance(a.get("uuid"), str) and a["uuid"]:
+                self.by_uuid[a["uuid"]] = a
+            download = a.get("download")
+            package = download.get("package") if isinstance(download, dict) else None
+            if isinstance(package, str) and package:    # apps without a package name must not match each other
+                self.by_package[package] = a
+
+    def find(self, uuid, package):
+        return self.by_uuid.get(uuid) or (self.by_package.get(package) if package else None)
+
+    def update_for(self, uuid, package, have):
+        """The version this catalog would bring the app to, or "" when it is current."""
+        entry = self.find(uuid, package)
+        latest = str(entry.get("version") or "") if entry else ""
+        return latest if have and newer(latest, have) else ""
 
 
 def desktop_fields(path):
+    """Name, Exec and Categories of a launcher entry, read the way the launcher reads
+    it: only the [Desktop Entry] group, blanks around the "=" ignored, and the last
+    of a repeated key wins. The index is matched to the launcher's apps by Exec, so
+    the two have to agree on what that line says."""
     fields = {}
+    inside = False
     try:
         for line in open(path, errors="replace"):
+            line = line.rstrip("\n").rstrip("\r")
+            if not line or line[0] in "#;":
+                continue
+            if line[0] == "[":
+                inside = line == "[Desktop Entry]"
+                continue
             key, sep, value = line.partition("=")
-            if sep and key in ("Name", "Exec", "Categories") and key not in fields:
-                fields[key] = value.strip()
+            key = key.strip(" \t")
+            if inside and sep and key in ("Name", "Exec", "Categories"):
+                fields[key] = value.strip(" \t")
     except OSError:
         pass
     return fields
 
 
-def build_index():
-    os.makedirs(CACHE, exist_ok=True)
-    apps = registry()
-    by_uuid, by_pkg = {}, {}
-    for a in apps:
-        if isinstance(a.get("uuid"), str) and a["uuid"]:
-            by_uuid[a["uuid"]] = a
-        download = a.get("download")
-        package = download.get("package") if isinstance(download, dict) else None
-        if isinstance(package, str) and package:    # apps without a package name must not match each other
-            by_pkg[package] = a
+def installed_view():
+    """{launcher entry: (store id, package, installed version)} for the apps the Store installed.
 
-    store = {}   # desktop path -> (uuid, package, installed version)
+    The Store's record says which app an entry belongs to. What is installed is
+    what dpkg says: the Store's record of the version can lag behind (an update
+    that installed but was never written back), and such an app then showed as
+    needing its update for good, however often it was updated. When dpkg does not
+    know the package by the name in the record, the package that owns the entry
+    is the app's package."""
     try:
         installed = json.load(open(os.path.join(STORE_STATE, "installed.json")))
     except Exception:
         installed = {}
     if not isinstance(installed, dict):
         installed = {}
+    view = {}
     for uuid, meta in installed.items():
         if not isinstance(meta, dict):
             continue
         files = meta.get("files")
         for path in files if isinstance(files, list) else []:
             if isinstance(path, str) and path.endswith(".desktop"):
-                store[os.path.realpath(path)] = (str(uuid), record_package(meta), str(meta.get("version") or ""))
-    # What is installed is what dpkg says is installed. The Store's own record can
-    # lag behind (an update that installed but was never written back), and an app
-    # then showed as needing its update for good, however often it was updated.
-    real = dpkg_versions(package for _, package, _ in store.values())
-    store = {path: (uuid, package, real.get(package) or have) for path, (uuid, package, have) in store.items()}
+                view[os.path.realpath(path)] = (str(uuid), record_package(meta), str(meta.get("version") or ""))
+    real = dpkg_versions(package for _, package, _ in view.values())
+    owners = dpkg_owners(path for path, (_, package, _) in view.items() if package not in real)
+    real.update(dpkg_versions(owners.values()))
+    for path, (uuid, package, recorded) in view.items():
+        if package not in real and path in owners:
+            package = owners[path]
+        view[path] = (uuid, package, real.get(package) or recorded)
+    return view
+
+
+def launcher_entries():
+    """The launcher's entries (*.desktop; hidden files are not entries), in name order."""
+    try:
+        names = os.listdir(APPS_DIR)
+    except OSError:
+        return []
+    return [os.path.join(APPS_DIR, n) for n in sorted(names) if n.endswith(".desktop") and not n.startswith(".")]
+
+
+def build_index():
+    os.makedirs(CACHE, exist_ok=True)
+    public = Catalog(registry())
+    view = installed_view()
+    # Ground0's own copy of the public catalog is how it hears of updates without
+    # waking the Store. What the Store will install is in the Store's own catalog,
+    # so that one decides. When the two disagree about an installed app and the
+    # Store's is the older copy, the Store is asked to refresh first.
+    theirs = store_catalog()
+    store = Catalog(theirs) if theirs is not None else public
+    if theirs is not None and any(public.update_for(*app) and not store.update_for(*app) for app in view.values()):
+        try:
+            behind = max(os.path.getmtime(f) for f in store_catalog_files()) \
+                < os.path.getmtime(REGISTRY_CACHE)
+        except (OSError, ValueError):
+            behind = False
+        if behind:
+            sync_store()
+            store = Catalog(store_catalog() or [])
 
     lines = []
-    for desk in sorted(glob.glob(os.path.join(APPS_DIR, "*.desktop"))):
+    for desk in launcher_entries():
         f = desktop_fields(desk)
         if not f.get("Exec"):
             continue
-        uuid, package, have = store.get(os.path.realpath(desk), ("", "", ""))
-        entry = by_uuid.get(uuid) or (by_pkg.get(package) if package else None)
-        category, new = "", ""
+        uuid, package, have = view.get(os.path.realpath(desk), ("", "", ""))
+        new = store.update_for(uuid, package, have)
+        entry = public.find(uuid, package) or store.find(uuid, package)
+        category = ""
         if entry:
             categories = entry.get("categories")
             if isinstance(categories, str):
                 category = categories
             elif isinstance(categories, list) and categories and isinstance(categories[0], str):
                 category = categories[0]
-            latest = str(entry.get("version") or "")
-            if have and latest and newer(latest, have):
-                new = latest
             if isinstance(entry.get("uuid"), str) and entry["uuid"]:
                 uuid = entry["uuid"]
         if not category:
@@ -226,23 +596,156 @@ def log(message):
         out.write(message.rstrip("\n") + "\n")
 
 
-def hand_over(arguments):
-    """Start this helper again in a systemd unit of its own. True when that worked."""
+SECRET_WAIT = 30          # seconds the two ends of a hand-over wait for each other
+
+
+def send_secret(path, secret):
+    """Write `secret` into the named pipe at `path` once the other end is reading."""
+    end = time.time() + SECRET_WAIT
+    while time.time() < end:
+        try:
+            pipe = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:             # nobody is reading yet
+            time.sleep(0.05)
+            continue
+        try:
+            os.write(pipe, (secret + "\n").encode("utf-8"))
+        except OSError:
+            return False
+        finally:
+            os.close(pipe)
+        return True
+    return False
+
+
+def receive_secret():
+    """The password the launcher handed over, when there is one waiting; else None.
+
+    It comes through a named pipe in the user's own runtime folder, which only that
+    user can open: a pipe keeps nothing, so it is never stored anywhere."""
+    path = os.environ.pop("GROUND0_AUTH", "")
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not path or not runtime or os.path.dirname(path) != runtime.rstrip("/"):
+        return None
+    try:
+        found = os.lstat(path)
+        if not stat.S_ISFIFO(found.st_mode) or found.st_uid != os.getuid():
+            return None
+        pipe = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    data = b""
+    end = time.time() + SECRET_WAIT
+    try:
+        while time.time() < end and len(data) < 1024:
+            try:
+                chunk = os.read(pipe, 1024)
+            except BlockingIOError:
+                chunk = None
+            if chunk:
+                data += chunk
+                if data.endswith(b"\n"):
+                    break
+            elif chunk == b"" and data:
+                break
+            else:
+                time.sleep(0.05)
+    finally:
+        os.close(pipe)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return data.decode("utf-8", "replace").rstrip("\n") if data else None
+
+
+def hand_over(arguments, secret=None):
+    """Start this helper again in a systemd unit of its own. True when that worked.
+
+    `secret` is passed to it through a named pipe (see receive_secret)."""
     if os.environ.get("GROUND0_DETACHED") == "1":
         return False
     runner = shutil.which("systemd-run")
-    if not runner or not os.environ.get("XDG_RUNTIME_DIR"):
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "").rstrip("/")
+    if not runner or not runtime:
         return False
     command = [runner, "--user", "--quiet", "--collect", "--setenv=GROUND0_DETACHED=1"]
-    for name in ("GROUND0_CACHE_DIR", "GROUND0_STORE_STATE", "GROUND0_APPS_DIR"):
+    for name in ("GROUND0_CACHE_DIR", "GROUND0_STORE_STATE", "GROUND0_APPS_DIR", "GROUND0_ZEROHERO_DIR"):
         if os.environ.get(name):
             command.append("--setenv=%s=%s" % (name, os.environ[name]))
-    command += [sys.executable or "python3", os.path.abspath(__file__)] + list(arguments)
+    pipe = None
     try:
-        return subprocess.run(command, timeout=20, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL).returncode == 0
+        if secret is not None:
+            pipe = os.path.join(runtime, "ground0-auth-%d" % os.getpid())
+            if os.path.lexists(pipe):
+                os.unlink(pipe)
+            os.mkfifo(pipe, 0o600)
+            command.append("--setenv=GROUND0_AUTH=" + pipe)
+        command += PYTHON + [os.path.abspath(__file__)] + list(arguments)
+        started = subprocess.run(command, timeout=20, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL).returncode == 0
+        if started and pipe:
+            send_secret(pipe, secret)       # if this fails, the update reports that it got none
+        return started
     except (OSError, subprocess.SubprocessError):
         return False
+    finally:
+        if pipe:
+            try:
+                os.unlink(pipe)
+            except OSError:
+                pass
+
+
+def can_sudo():
+    """True when sudo runs a command for this process without asking for a password."""
+    try:
+        return subprocess.run(["sudo", "-n", "true"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def authenticate(password):
+    """Have sudo check `password`. "" when it now runs commands for this process without
+    asking; else "wrong", "refused" (this account may not use sudo) or "again" (sudo
+    is set to ask every single time).
+
+    With no terminal, sudo remembers a checked password for the process that started
+    it, for a few minutes: that is this process. 0Hero's engine runs inside it, so the
+    engine's own "sudo -n" commands are covered, and no other program is."""
+    if can_sudo():          # it does not ask after all ("sudo -v" would still want a
+        return ""           # password on an account with both kinds of rule)
+    try:
+        check = subprocess.run(["sudo", "-S", "-p", "", "-v"], input=password + "\n", capture_output=True,
+                               text=True, timeout=60, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError):
+        return "refused"
+    if check.returncode != 0:
+        said = (check.stderr or "").lower()
+        refused = "may not run sudo" in said or "not in the sudoers" in said or "not allowed" in said
+        return "refused" if refused else "wrong"
+    return "" if can_sudo() else "again"
+
+
+def forget_sudo():
+    """Drop what sudo remembers for this process."""
+    try:
+        subprocess.run(["sudo", "-k"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def keep_sudo(stop, every=120):
+    """Until `stop` is set, keep sudo's memory of the password from running out while
+    one long install is under way (each use counts as fresh for a few more minutes)."""
+    while not stop.wait(every):
+        try:
+            subprocess.run(["sudo", "-n", "-v"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def package_work_running():
@@ -270,19 +773,47 @@ def store_work_running():
 
 
 def cut_short(listing=None):
-    """Packages dpkg left unpacked or half configured (an install that was interrupted)."""
+    """Packages dpkg left unpacked or half configured (an install that was interrupted).
+
+    Asked of dpkg once for each state of its records: this runs at every start of the
+    home screen, and nearly always the answer is the one from last time."""
+    stamp = None
     if listing is None:
+        stamp = dpkg_stamp()
+        names = kept("unfinished.json", stamp)
+        if isinstance(names, list) and all(isinstance(n, str) for n in names):
+            return names
         try:
             listing = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\n"],
-                                     capture_output=True, text=True, timeout=60).stdout
+                                     capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
             return []
+        if listing.returncode != 0:
+            stamp = None                # not an answer to keep
+        listing = listing.stdout
     names = []
     for line in listing.splitlines():
         state, _, name = line.partition("\t")
         if len(state) >= 2 and state[1] in ("U", "F") and name.strip():
             names.append(name.strip())
+    if stamp is not None and stamp == dpkg_stamp():
+        keep("unfinished.json", stamp, names)
     return names
+
+
+def pending_install():
+    """True when the Store has an unfinished install on record that is not just starting
+    (a record only seconds old belongs to an install that is still under way)."""
+    try:
+        return time.time() - os.path.getmtime(os.path.join(STORE_STATE, "pending-package.json")) > 60
+    except OSError:
+        return False
+
+
+def nothing_to_heal():
+    """True when no install was cut short. Cheap: looked at before anything else is
+    started, since at nearly every start of the home screen this is the whole job."""
+    return not pending_install() and not cut_short()
 
 
 def finish_packages(note=lambda message: None):
@@ -306,6 +837,8 @@ def finish_packages(note=lambda message: None):
 def heal():
     """Run at launcher start: put right an install that was cut short, without being asked."""
     os.makedirs(CACHE, exist_ok=True)
+    if nothing_to_heal():
+        return 0
     try:
         if time.time() - os.path.getmtime(HEAL_STAMP) < HEAL_EVERY:
             return 0
@@ -318,15 +851,29 @@ def heal():
         with open(HEAL_LOG, "a") as out:
             out.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
 
-    # A record that is only seconds old belongs to an install that is still starting.
-    try:
-        pending = time.time() - os.path.getmtime(os.path.join(STORE_STATE, "pending-package.json")) > 60
-    except OSError:
-        pending = False
-    if not cut_short() and not pending:
+    pending = pending_install()
+    broken = cut_short()
+    if not broken and not pending:
         return 0
-    open(HEAL_STAMP, "w").close()
-    finish_packages(note)
+    # A package whose own install script fails can never be finished from here.
+    # The stamp remembers which packages were tried and how often; once the same
+    # ones have failed HEAL_TRIES times they are left for their owner to sort out.
+    names = " ".join(sorted(broken))
+    try:
+        before, _, count = open(HEAL_STAMP).read().strip().rpartition("\t")
+        tries = int(count) if before == names else 0
+    except (OSError, ValueError):
+        tries = 0
+    if broken and tries >= HEAL_TRIES:
+        if not pending:
+            return 0
+    else:
+        with open(HEAL_STAMP, "w") as out:
+            out.write("%s\t%d\n" % (names, tries + 1 if broken else 0))
+        if finish_packages(note):
+            open(HEAL_STAMP, "w").close()
+        elif tries + 1 >= HEAL_TRIES:
+            note("giving up on these until something changes")
     if pending and os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
         sys.path.insert(0, ZEROHERO_DIR)
         try:
@@ -343,37 +890,87 @@ def heal():
 
 
 def wanted_updates(hero, uuids):
-    """The updates asked for, decided by this helper's own version comparison.
+    """The updates asked for, decided the way the Updates list decides: the same
+    records, the same answers from dpkg, the Store's own catalog. The list and
+    the updater then cannot go on disagreeing about an app.
 
     0Hero's engine installs them, but its own list is not used to choose: 0Hero
-    1.0.0 reads "0.1.0-rev10" and "0.1.0-rev11" as the same version, so an app
-    whose new version differs only in such a suffix stayed in the Updates list
-    for good ("nothing to update").
+    1.0.0 reads "0.1.0-rev10" and "0.1.0-rev11" as the same version, and it
+    passes over an app whose record does not name its package.
     """
-    installed = hero.installed_apps()
-    apps = hero.registry_apps()
-    by_uuid = {a["uuid"]: a for a in apps if a.get("uuid")}
-    by_package = {(a.get("download") or {}).get("package"): a for a in apps}
-    found = []
-    for uuid, (package, have) in installed.items():
-        app = by_uuid.get(uuid) or by_package.get(package)
-        if not app or not app.get("uuid") or not app.get("version"):
+    # Not while the index has the Store refreshing. Writing the file also notes
+    # that the Store's catalog is being looked after right now (0Hero has it
+    # refreshed first when it is more than ten minutes old).
+    with open(CATALOG_LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        store = Catalog(hero.registry_apps())
+    # The ids asked for come from this helper's copy of the public catalog. The
+    # Store may be reading a server whose ids are not the same, so an app is also
+    # recognised by its package name.
+    public = Catalog(registry(allow_fetch=False))
+    packages = {package for package, a in public.by_package.items() if a.get("uuid") in uuids}
+    found = {}
+    for uuid, package, have in installed_view().values():
+        app = store.find(uuid, package)
+        if not app or not app.get("uuid"):
             continue
-        if app["uuid"] not in uuids and uuid not in uuids:
+        if app["uuid"] not in uuids and uuid not in uuids and package not in packages:
             continue
-        if newer(app["version"], have):
-            found.append(hero.Update(app["uuid"], app.get("title") or package, package, have, app["version"]))
+        new = store.update_for(uuid, package, have)
+        if new:
+            found[app["uuid"]] = hero.Update(app["uuid"], app.get("title") or package, package, have, new)
     own = getattr(hero, "SELF_PACKAGE", "")
-    found.sort(key=lambda u: (u.package == own, u.title.lower()))   # 0Hero itself last
-    return found
+    return sorted(found.values(), key=lambda u: (u.package == own, u.title.lower()))   # 0Hero itself last
 
 
-def apply_updates(uuids):
+def update_lock():
+    """The lock an update holds while it runs, or None when another update has it."""
     os.makedirs(CACHE, exist_ok=True)
-    open(LOG, "w").close()
+    handle = open(LOCK, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def apply_updates(uuids, password=None):
+    """Update those apps. `password` is the user's, for an account where sudo asks."""
+    if password is None:
+        return run_updates(uuids)
+    stop = threading.Event()
+    try:
+        return run_updates(uuids, password, lambda: threading.Thread(target=keep_sudo, args=(stop,), daemon=True).start())
+    finally:
+        stop.set()
+        forget_sudo()
+
+
+def run_updates(uuids, password=None, authenticated=lambda: None):
+    os.makedirs(CACHE, exist_ok=True)
+    # One update at a time. A second one (asked for after Esc, or by a launcher that
+    # restarted while the first was still running) leaves the log alone: the screen
+    # then simply follows the update that is already under way.
+    lock = update_lock()
+    if lock is None:
+        log("STATUS an update is already running")
+        return 0
+    with open(LOG, "w") as out:
+        out.write("STATUS getting ready\n")    # at once: the screen waits for a first line
     if not os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
         log("RESULT failed 0Hero is not installed")
         return 4
+    if password is not None:
+        problem = authenticate(password)
+        if problem == "wrong":
+            log("ASK password wrong")       # the launcher asks again
+            return 4
+        if problem:
+            log("RESULT failed " + ("this account may not use sudo" if problem == "refused" else
+                                    "sudo here asks for the password every time; updates cannot run that way"))
+            return 4
+        authenticated()
     sys.path.insert(0, ZEROHERO_DIR)
     try:
         import zerohero_core as hero
@@ -383,7 +980,7 @@ def apply_updates(uuids):
             log("RESULT failed the Store has an unfinished transaction")
             return 3
         if not hero.can_sudo():
-            log("RESULT failed needs passwordless sudo")
+            log("RESULT failed sudo asks for a password here; updates need it not to")
             return 4
         log("STATUS checking for updates")
         try:
@@ -391,6 +988,10 @@ def apply_updates(uuids):
         except (AttributeError, KeyError, TypeError, ValueError):   # a 0Hero with a different shape
             wanted = [u for u in hero.find_updates() if u.uuid in uuids]
         if not wanted:
+            try:
+                build_index()       # the list offered these: it looks again, with what was just learned
+            except Exception:
+                pass
             log("RESULT ok nothing to update")
             return 0
         total = len(wanted)
@@ -404,7 +1005,16 @@ def apply_updates(uuids):
             elif u.status == "failed":
                 log("STATUS %d/%d %s FAILED: %s" % (position, total, u.title, u.error))
 
-        failed = hero.run_updates(wanted, show)
+        failed = list(hero.run_updates(wanted, show))
+        # "Updated" has to mean updated: an install that reported success but left
+        # the old version in place is a failure, and is said to be one.
+        real = dpkg_versions(u.package for u in wanted)
+        for u in wanted:
+            now = real.get(u.package)
+            if u not in failed and now and newer(u.new, now):
+                u.error = "reported done, but version %s is still installed" % now
+                failed.append(u)
+                log("STATUS %d/%d %s FAILED: %s" % (wanted.index(u) + 1, total, u.title, u.error))
     except Exception as error:   # never leave the launcher waiting on a missing RESULT line
         log("RESULT failed %s" % str(error)[:120])
         return 2
@@ -419,7 +1029,26 @@ def apply_updates(uuids):
     return 0
 
 
+def utf8_text():
+    """Start again reading and writing text as UTF-8 if this system would use something else.
+
+    Launcher entries, the Store's files and the index are UTF-8 whatever language the
+    system is set to. Python goes by the system's encoding instead, and under an older
+    one (EUC-JP, Big5, GB2312, EUC-KR...) the index could not be written at all. Its
+    UTF-8 mode can only be chosen at start, and covers 0Hero's engine as well."""
+    if sys.flags.utf8_mode or not sys.executable:
+        return
+    # Python names the system's text encoding here (it is what it uses for file names).
+    if sys.getfilesystemencoding().lower().replace("-", "").replace("_", "") == "utf8":
+        return
+    try:
+        os.execv(sys.executable, PYTHON + ["-X", "utf8", os.path.abspath(__file__)] + sys.argv[1:])
+    except OSError:
+        pass        # carry on as we are
+
+
 def main(argv):
+    utf8_text()
     if len(argv) >= 1 and argv[0] == "index":
         try:
             print("%d entries" % build_index())
@@ -428,10 +1057,34 @@ def main(argv):
             return 1
         return 0
     if len(argv) >= 2 and argv[0] == "apply":
-        if hand_over(argv):
+        password = None
+        if argv[1] == "--password-stdin":
+            password = sys.stdin.readline(1024).rstrip("\n")
+            argv = [argv[0]] + argv[2:]
+        if os.environ.get("GROUND0_DETACHED") == "1":
+            password = receive_secret()
+        else:
+            lock = update_lock()
+            if lock is None:                # an update is already running: follow that one
+                log("STATUS an update is already running")
+                return 0
+            with open(LOG, "w") as out:     # written before the hand-over, which can take a
+                out.write("STATUS starting\n")    # while on a busy device
+            lock.close()
+            if password is None and not can_sudo():
+                if not os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
+                    log("RESULT failed 0Hero is not installed")     # no password would help
+                    return 4
+                log("ASK password")         # the launcher asks for it and starts this again
+                return 0
+        if len(argv) < 2:
+            return 64
+        if hand_over(argv, password):
             return 0
-        return apply_updates(set(argv[1:]))
+        return apply_updates(set(argv[1:]), password)
     if len(argv) >= 1 and argv[0] == "heal":
+        if os.environ.get("GROUND0_DETACHED") != "1" and nothing_to_heal():
+            return 0            # the usual case: nothing more is started
         if hand_over(argv):
             return 0
         return heal()

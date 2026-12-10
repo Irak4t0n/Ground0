@@ -1,11 +1,28 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Ground0 control: switch between Ground0 and the stock launcher.
+# The launcher belongs to the logged-in user, not to root: "sudo ground0 on" would
+# look at root's (empty) session and change nothing. Run again as the user who
+# typed sudo, or say so.
+if [ "$(id -u)" = 0 ]; then
+    if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != root ] && command -v runuser >/dev/null 2>&1; then
+        uid=$(id -u "$SUDO_USER") || exit 1
+        exec runuser -u "$SUDO_USER" -- env HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)" \
+            XDG_RUNTIME_DIR="/run/user/$uid" "$0" "$@"
+    fi
+    echo "Run this without sudo, as the user the Cardputer logs in as."; exit 1
+fi
 RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR="$RUN"
 OFF="$HOME/.config/ground0/disabled"
 
-restart() { systemctl --user daemon-reload; systemctl --user restart APPLaunch.service; }
+restart() {
+    systemctl --user daemon-reload 2>/dev/null
+    if ! systemctl --user restart APPLaunch.service; then
+        echo "The launcher service could not be restarted from here. Reboot, or run this on the device itself (keyboard or SSH as the logged-in user)."
+        exit 1
+    fi
+}
 
 case "$1" in
 on)
@@ -23,8 +40,52 @@ status)
     if [ -e "$OFF" ] || [ -e /etc/ground0/disabled ]; then echo "switched off: the stock launcher runs"
     elif [ -e "$RUN/ground0-fallback" ]; then echo "fell back to the stock launcher after a crash loop ('ground0 on' retries)"
     else echo "switched on"; fi
-    echo "launcher service: $(systemctl --user is-active APPLaunch.service)" ;;
+    echo "launcher service: $(systemctl --user is-active APPLaunch.service)"
+    [ -x /usr/lib/ground0/ground0-console ] && /usr/lib/ground0/ground0-console status
+    crashes=$(grep -c '^--- ' "$HOME/.cache/ground0/crash.log" 2>/dev/null)
+    if [ "${crashes:-0}" -gt 0 ]; then
+        echo "crashes on record: $crashes, in ~/.cache/ground0/crash.log (worth attaching to a bug report)"
+    fi ;;
+console)
+    # With no desktop running, the console behind the launcher receives the
+    # keyboard. Ground0 holds it; 'shell' hands it back as a normal login shell.
+    KEEP="$HOME/.config/ground0/console-shell"
+    case "$2" in
+    shell) mkdir -p "$(dirname "$KEEP")" && : > "$KEEP"
+           echo "From the next boot the first console is a normal shell again."
+           echo "With no desktop running, everything typed on the device is also typed into it." ;;
+    hold)  rm -f "$KEEP"; echo "From the next boot the first console is held again." ;;
+    ""|status) /usr/lib/ground0/ground0-console status ;;
+    *) echo "usage: ground0 console [status | hold | shell]"; exit 2 ;;
+    esac ;;
+monstermesh)
+    # MonsterMesh multiplayer daemon. Off until asked for: with the LoRa cap on it adds
+    # the MonsterMesh channel to this device's radio node, and it talks to the MonsterMesh
+    # MQTT broker over the internet.
+    UNIT=ground0-monstermesh.service
+    if [ ! -x /usr/lib/ground0/monstermesh/mmd ]; then echo "This build of Ground0 has no MonsterMesh daemon."; exit 1; fi
+    case "$2" in
+    on)  missing=""
+         for module in meshtastic paho.mqtt.client cryptography; do
+             python3 -c "import $module" 2>/dev/null || missing="$missing $module"
+         done
+         if [ -n "$missing" ]; then
+             echo "Missing Python libraries:$missing"
+             echo "Install them with: sudo apt install python3-meshtastic python3-paho-mqtt python3-cryptography"; exit 1
+         fi
+         systemctl --user daemon-reload
+         systemctl --user enable --now "$UNIT" && echo "MonsterMesh multiplayer is on." ;;
+    off) systemctl --user disable --now "$UNIT" 2>/dev/null
+         systemctl --user stop ground0-mm-mqtt-tls.service 2>/dev/null
+         echo "MonsterMesh multiplayer is off. The MonsterMesh channel stays on the radio node until you remove it there." ;;
+    ""|status)
+         echo "daemon: $(systemctl --user is-active "$UNIT")  (starts at login: $(systemctl --user is-enabled "$UNIT" 2>/dev/null || echo no))"
+         if systemctl is-active --quiet meshzero 2>/dev/null && meshzerod hw present >/dev/null 2>&1; then
+             echo "LoRa cap: on, MonsterMesh travels by radio and MQTT"
+         else echo "LoRa cap: off or lent to another app, MonsterMesh travels by MQTT only"; fi ;;
+    *) echo "usage: ground0 monstermesh [status | on | off]"; exit 2 ;;
+    esac ;;
 *)
-    echo "usage: ground0 on | off | status"
+    echo "usage: ground0 on | off | status | console [status | hold | shell] | monstermesh [status | on | off]"
     echo "Remove Ground0 completely with: sudo apt remove ground0"; exit 2 ;;
 esac

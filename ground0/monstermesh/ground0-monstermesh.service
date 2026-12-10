@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=MonsterMesh daemon (LoRa through MeshZero when the cap is on, MQTT otherwise)
+Wants=ground0-mm-mqtt-tls.service
+
+[Service]
+ExecStart=/usr/lib/ground0/monstermesh/mm-run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

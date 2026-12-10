@@ -56,7 +56,13 @@ std::string capture_now(const char *const *argv, int timeout_ms = 3000);
 // own background runner never collects its children, which leaves a defunct
 // process behind for each one; these are collected by reap_background().
 void run_background(const char *const *argv);
+// The same, with `input` as the command's standard input. For handing over a
+// password: it goes through a pipe, never a command line, a file or the environment.
+void run_background_input(const char *const *argv, const std::string &input);
 void reap_background();
+
+// Overwrites a text that held a secret before it is released.
+void wipe(std::string &secret);
 
 enum class Switch { Unknown, On, Off };
 

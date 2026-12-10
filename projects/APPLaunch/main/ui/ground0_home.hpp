@@ -112,7 +112,15 @@ private:
     void apply_index();
     void request_index();
     void start_update(const std::vector<std::string> &uuids);
+    void launch_update(const std::string *password);
     void finish_update(const std::string &message);
+    // An account where sudo asks for a password: the updater says so, and the
+    // password is asked for here and handed to it.
+    void open_ask(bool wrong);
+    void close_ask();
+    void build_ask();
+    void paint_ask();
+    Action handle_ask_key(const struct key_item &item);
     void toggle_favorite();
     void note_launch();
     bool is_favorite(const std::string &name) const;
@@ -215,6 +223,14 @@ private:
     std::size_t apps_signature_ = 0;   // which apps were listed at the last set_items()
     lv_timer_t *update_timer_ = nullptr;
     bool updating_ = false;
+    std::vector<std::string> update_uuids_;   // what the running (or waiting) update was asked for
+    bool asking_ = false;           // the password panel is open
+    bool ask_wrong_ = false;        // it is open again because the last one was wrong
+    int ask_tries_ = 0;
+    std::string secret_;            // the password while it is being typed; wiped as soon as it is handed over
+    lv_obj_t *ask_panel_ = nullptr;
+    lv_obj_t *ask_value_ = nullptr;
+    std::string update_last_;      // the last line seen in the update log
     int update_ticks_ = 0;
     std::vector<std::string> favorites_;   // app names
     std::vector<std::string> recents_;     // app names, newest first

@@ -2,6 +2,13 @@
 set -e
 # Give Wi-Fi back to the built-in radio before the helper goes away.
 if [ "$1" = remove ]; then
+    for dir in /run/user/*; do
+        uid=${dir##*/}
+        [ "$uid" -ge 1000 ] 2>/dev/null || continue
+        name=$(id -nu "$uid" 2>/dev/null) || continue
+        systemctl --user --machine="$name@.host" disable --now ground0-monstermesh.service 2>/dev/null || true
+        systemctl --user --machine="$name@.host" stop ground0-mm-mqtt-tls.service 2>/dev/null || true
+    done
     systemctl disable --now ground0-wifi-keep.timer >/dev/null 2>&1 || true
     rm -f /etc/ground0/wifi-follow
     # An adapter that was put aside for an app is released first.

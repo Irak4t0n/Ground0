@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=MonsterMesh: TLS doorway to the MQTT broker for the radio node (this device only)
+PartOf=ground0-monstermesh.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/ground0/monstermesh/mm-mqtt-tls.py
+Restart=always
+RestartSec=5

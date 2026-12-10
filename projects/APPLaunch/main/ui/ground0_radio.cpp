@@ -7,6 +7,7 @@
 #include "ground0_radio.hpp"
 
 #include "cp0_lvgl_app.h"
+#include "ground0_apps.hpp"
 #include "ground0_settings.hpp"
 #include "ground0_system.hpp"
 #include "ui.h"
@@ -41,8 +42,7 @@ Radio::Radio()
 {
     unit_ = settings::get("radio_unit", "meshzero.service");
     if (!safe_unit(unit_)) unit_.clear();
-    free_list_ = settings::get("radio_free", "lora-tunnel,quartermaster,camillia-launch,camillia,cap-lora-1262,"
-                                             "pocket-lorascan,octet,meshterm");
+    free_list_ = settings::get("radio_free", kFreeRadioApps);
     mesh_list_ = settings::get("radio_mesh", "1999online");
     restore_ = settings::get("radio_restore", "1") != "0";
     if (const char *sim = std::getenv("GROUND0_RADIO_SIM")) {

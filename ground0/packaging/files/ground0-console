@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Ground0 console guard.
+#
+# The Cardputer Zero logs its first console (tty1) in by itself, and that login
+# shell sits behind the launcher. While no desktop is running, tty1 is the
+# console the keyboard types into: every key pressed in the launcher or in an
+# app also reaches that shell, and Enter runs it as a command. This keeps the
+# login session (the launcher may depend on it) and throws the keyboard input
+# away instead of handing it to a shell.
+#
+#   ground0-console wanted   exit 0 when this login shell should be held
+#   ground0-console hold     hold this console: read the keyboard, discard it
+#   ground0-console status   say what applies on this device
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+AUTOLOGIN_DIR=/etc/systemd/system/getty@tty1.service.d
+OPT_OUT_ALL=/etc/ground0/console-shell
+OPT_OUT_USER="${HOME:-/nonexistent}/.config/ground0/console-shell"
+
+# tty1 logs in without a password: nobody chose to open this shell.
+autologin() { grep -qs -e '--autologin' "$AUTOLOGIN_DIR"/*.conf; }
+
+# A desktop that starts at boot takes the keyboard to its own console, and
+# tty1 is then out of reach of it.
+desktop_boots() {
+    [ "$(systemctl get-default 2>/dev/null)" = graphical.target ] || return 1
+    systemctl is-enabled --quiet display-manager.service 2>/dev/null
+}
+
+opted_out() { [ -e "$OPT_OUT_ALL" ] || [ -e "$OPT_OUT_USER" ]; }
+
+wanted() {
+    [ "$(tty 2>/dev/null)" = /dev/tty1 ] || return 1
+    opted_out && return 1
+    autologin || return 1
+    desktop_boots && return 1
+    return 0
+}
+
+case "$1" in
+wanted)
+    wanted ;;
+hold)
+    # Keys that would interrupt or suspend are ordinary input here.
+    trap '' INT QUIT TSTP
+    stty -echo -icanon -isig -ixon min 1 time 0 2>/dev/null
+    echo "Ground0 is holding this console, so the keyboard does not type into a shell behind the launcher."
+    echo "For a shell use SSH, or another console (Ctrl+Alt+F2). 'ground0 console shell' gives this one back."
+    exec cat >/dev/null ;;
+status)
+    if opted_out; then echo "console: a normal shell (chosen with 'ground0 console shell')"
+    elif ! autologin; then echo "console: a normal login prompt (tty1 does not log in by itself)"
+    elif desktop_boots; then echo "console: a normal shell (the desktop starts at boot and takes the keyboard)"
+    else echo "console: held (the keyboard does not reach a shell behind the launcher)"; fi ;;
+*)
+    echo "usage: ground0-console wanted | hold | status"; exit 2 ;;
+esac

@@ -1,4 +1,4 @@
-#!/opt/monstermesh/bin/.venv/bin/python3
+#!/usr/bin/python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Local doorway to the MonsterMesh MQTT broker for the radio node.
 
