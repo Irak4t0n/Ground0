@@ -114,6 +114,12 @@ private:
     void start_update(const std::vector<std::string> &uuids);
     void launch_update(const std::string *password);
     void finish_update(const std::string &message);
+    // An install that was cut short (a power cut, a switch-off in the middle of a
+    // long one) is finished in the background at start. It can take minutes, and
+    // for those minutes the screen says so: with nothing to see, the device looks
+    // idle and gets switched off again.
+    void watch_repair();
+    void paint_footer();
     // An account where sudo asks for a password: the updater says so, and the
     // password is asked for here and handed to it.
     void open_ask(bool wrong);
@@ -132,6 +138,7 @@ private:
     static void on_status_timer(lv_timer_t *timer) noexcept;
     static void on_radio_timer(lv_timer_t *timer) noexcept;
     static void on_update_timer(lv_timer_t *timer) noexcept;
+    static void on_repair_timer(lv_timer_t *timer) noexcept;
     static void on_quick_timer(lv_timer_t *timer) noexcept;
     static void on_save_timer(lv_timer_t *timer) noexcept;
     static void on_probe_timer(lv_timer_t *timer) noexcept;
@@ -222,6 +229,9 @@ private:
     long store_stamp_ = 0;          // date of the Store's installed-apps record when the index was last asked for
     std::size_t apps_signature_ = 0;   // which apps were listed at the last set_items()
     lv_timer_t *update_timer_ = nullptr;
+    lv_timer_t *repair_timer_ = nullptr;
+    std::string repairing_;         // the apps whose install is being finished right now, "" when none
+    bool repair_toast_ = false;     // the notice about it is still up, until the first key
     bool updating_ = false;
     std::vector<std::string> update_uuids_;   // what the running (or waiting) update was asked for
     bool asking_ = false;           // the password panel is open

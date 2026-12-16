@@ -8,9 +8,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <sstream>
+#include <sys/file.h>
+#include <unistd.h>
 
 namespace ground0 {
 
@@ -93,6 +97,34 @@ bool listed(const std::vector<std::string> &keys, const std::string &list)
         if (!word.empty() && std::find(keys.begin(), keys.end(), word) != keys.end()) return true;
     }
     return false;
+}
+
+std::string repair_running(const std::string &path)
+{
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return {};
+    std::string names;
+    if (flock(fd, LOCK_SH | LOCK_NB) == 0) {
+        flock(fd, LOCK_UN);         // nobody is at work
+    } else if (errno == EWOULDBLOCK) {
+        char buffer[200];
+        const ssize_t got = read(fd, buffer, sizeof(buffer));
+        for (ssize_t i = 0; i < got && buffer[i] != '\n'; ++i) {
+            const unsigned char c = static_cast<unsigned char>(buffer[i]);
+            if (c >= 0x20 && c != 0x7f) names.push_back(buffer[i]);     // text, in any script
+        }
+        constexpr std::size_t kMost = 40;       // what the foot of the screen has room for
+        if (names.size() > kMost) {
+            std::size_t cut = kMost;
+            while (cut > 0 && (static_cast<unsigned char>(names[cut]) & 0xC0) == 0x80) --cut;   // not inside a character
+            names.erase(cut);
+            names += "...";
+        }
+        while (!names.empty() && names.back() == ' ') names.pop_back();
+        if (names.empty()) names = "an app";
+    }
+    close(fd);
+    return names;
 }
 
 } // namespace ground0

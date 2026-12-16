@@ -5,7 +5,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace {
@@ -118,7 +120,27 @@ int main()
         is((std::string("radio to itself: ") + app.name).c_str(),
            yes(listed(app_keys(app.name, app.exec, app.id), kFreeRadioApps)), app.free ? "yes" : "no");
 
+    // An install being finished: the helper's marker counts only while it is locked.
+    const std::string marker = folder + "/repair";
+    is("no marker, no repair", repair_running(marker), "");
+    std::ofstream(marker) << "Flint, Other App\n";
+    is("a marker nobody holds is what a power cut left: no repair", repair_running(marker), "");
+    int held = open(marker.c_str(), O_RDWR);
+    flock(held, LOCK_EX);
+    is("a marker that is held names what is being finished", repair_running(marker), "Flint, Other App");
+    is("and can be asked again", repair_running(marker), "Flint, Other App");
+    close(held);
+    is("released, it is over", repair_running(marker), "");
+    std::ofstream(marker) << "\n";
+    held = open(marker.c_str(), O_RDWR);
+    flock(held, LOCK_EX);
+    is("held but not yet written", repair_running(marker), "an app");
+    std::ofstream(marker) << "A very long name of an app \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe5\x90\x8d\xe5\x89\x8d and more\tand more\n";
+    is("a long line is cut between characters, and control characters are dropped",
+       repair_running(marker), "A very long name of an app \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae...");
+    close(held);
     if (std::system((std::string("rm -rf ") + folder).c_str()) != 0) std::printf("could not remove the test folder\n");
+
     if (fails) {
         std::printf("apps: %d of %d checks FAILED\n", fails, checks);
         return 1;

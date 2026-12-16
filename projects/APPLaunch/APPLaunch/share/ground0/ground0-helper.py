@@ -22,6 +22,12 @@ and stops; the launcher asks for it and runs "apply --password-stdin UUID...",
 with the password as the first line of standard input. It is never put on a
 command line, in a file or in the environment.
 
+While "heal" (or "apply") finishes an install that was cut short it keeps
+~/.cache/ground0/repair locked, with the names of the apps in it. The home
+screen shows them for as long as the lock is held; an "apply" started meanwhile
+waits for it. A simulated apt run (`apt-get -s`, as update checkers use) is not
+an install and is not waited for.
+
 "apply" and "heal" hand themselves to a systemd unit of their own. An update
 runs underneath the launcher, and some packages restart the launcher from
 their install script; systemd would then kill the install together with the
@@ -69,6 +75,15 @@ HEAL_LOG = os.path.join(CACHE, "heal.log")
 HEAL_STAMP = os.path.join(CACHE, "heal.stamp")
 HEAL_EVERY = 120      # seconds; a healed package may restart the launcher, which asks again
 HEAL_TRIES = 3        # a package that still will not finish after this many starts is left alone
+HEAL_WAIT = 900       # seconds the repair waits for somebody else's install to end
+HEAL_PAUSE = 5.0
+REPAIR = os.path.join(CACHE, "repair")    # what is being finished now; locked for as long as it is
+FINISH_LIMIT = 3600   # seconds an install script may take to finish (one was seen to need nine minutes)
+WAIT_LIMIT = 3600     # seconds an update waits for an install that is being finished
+WAIT_PAUSE = 3.0
+TIMES = os.path.join(CACHE, "install-times.json")     # how long each package took to install here
+SLOW = 150            # seconds; a package that takes longer goes to the end of a batch
+SLOW_KNOWN = {"flint": 360}   # measured on a Cardputer Zero: its install script builds a Python environment
 STORE_STATE = os.environ.get("GROUND0_STORE_STATE") or os.path.join(HOME, ".local", "share", "cardputerzero-appstore")
 APPS_DIR = os.environ.get("GROUND0_APPS_DIR", "/usr/share/APPLaunch/applications")
 REGISTRY_URL = "https://cardputerzero.github.io/generated/registry.json"
@@ -748,15 +763,42 @@ def keep_sudo(stop, every=120):
             pass
 
 
+APT_CHANGES = {"install", "reinstall", "upgrade", "full-upgrade", "dist-upgrade", "remove", "purge",
+               "autoremove", "auto-remove", "autopurge", "build-dep", "satisfy", "source", "dselect-upgrade"}
+APT_PRETENDS = {"-s", "--simulate", "--just-print", "--dry-run", "--recon", "--no-act"}
+
+
+def apt_changes(arguments):
+    """True when this apt command line installs or removes something. A simulation
+    (`apt-get -s upgrade`, which an update checker may run for minutes after every
+    start and after every install) and a listing change nothing and hold no lock."""
+    words = arguments[1:]
+    if APT_PRETENDS.intersection(words) or any(re.fullmatch(r"-[A-Za-z]*s[A-Za-z]*", w) for w in words):
+        return False
+    return bool(APT_CHANGES.intersection(w for w in words if not w.startswith("-")))
+
+
+def command_line(pid):
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as source:
+            return [part.decode("utf-8", "replace") for part in source.read().split(b"\0") if part]
+    except OSError:
+        return []           # it has ended
+
+
 def package_work_running():
-    """True while dpkg or apt is busy: somebody else's install is not ours to finish."""
+    """True while dpkg or apt is installing: somebody else's install is not ours to finish."""
     for name in ("dpkg", "apt", "apt-get"):
         try:
-            if subprocess.run(["pgrep", "-x", name], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=10).returncode == 0:
-                return True
+            found = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True, timeout=10).stdout.split()
         except (OSError, subprocess.SubprocessError):
-            pass
+            continue
+        for pid in found:
+            if name == "dpkg":
+                return True
+            arguments = command_line(pid)
+            if arguments and apt_changes(arguments):
+                return True
     return False
 
 
@@ -816,22 +858,181 @@ def nothing_to_heal():
     return not pending_install() and not cut_short()
 
 
+def titles_of(packages):
+    """What the user knows those packages as: the names their apps go by in the catalog."""
+    names = []
+    try:
+        known = Catalog(registry(allow_fetch=False)).by_package
+    except Exception:
+        known = {}
+    for package in packages:
+        title = known.get(package, {}).get("title")
+        title = " ".join(title.split()) if isinstance(title, str) else ""
+        names.append(title[:24] if title else package[:24])
+    return names
+
+
+def repair_open(names):
+    """Say what is being finished, for the home screen and for an update started
+    meanwhile. The file is locked for as long as the work goes on and the lock is
+    what is looked at: unlike a file, a lock cannot be left behind by a power cut.
+    None when another run of this helper is already finishing something."""
+    os.makedirs(CACHE, exist_ok=True)
+    handle = open(REPAIR, "a+")
+    for attempt in range(5):        # a reader holds it for an instant while it looks
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            time.sleep(0.2)
+    else:
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(", ".join(names) + "\n")
+    handle.flush()
+    return handle
+
+
+def repair_close(handle):
+    try:
+        handle.seek(0)
+        handle.truncate()
+    except OSError:
+        pass
+    handle.close()
+
+
+def repair_running():
+    """What another run of this helper is finishing right now ("Flint"), or ""."""
+    try:
+        handle = open(REPAIR)
+    except OSError:
+        return ""
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return " ".join(handle.readline(200).split()) or "an app"
+    return ""
+
+
+def install_times():
+    """Seconds each package took to install on this device the last time."""
+    try:
+        with open(TIMES) as source:
+            times = json.load(source)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(times, dict):
+        return {}
+    return {k: v for k, v in times.items() if isinstance(k, str) and isinstance(v, (int, float)) and v >= 0}
+
+
+def remember_time(package, seconds, at_least=False):
+    """Keep how long that package took. `at_least` for an install that did not get to
+    its end: it is known to take that long or longer, so a longer time on record stays."""
+    times = install_times()
+    seconds = int(seconds)
+    if at_least and times.get(package, 0) >= seconds:
+        return
+    times[package] = seconds
+    try:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(TIMES + ".new", "w") as out:
+            json.dump(times, out)
+        os.replace(TIMES + ".new", TIMES)
+    except OSError:
+        pass
+
+
+def slowness(package, times=None):
+    """0 for a package that installs in ordinary time, else the seconds it is known to
+    need: learned on this device, or measured elsewhere for the few in SLOW_KNOWN."""
+    times = install_times() if times is None else times
+    seconds = times.get(package, SLOW_KNOWN.get(package, 0))
+    return int(seconds) if seconds >= SLOW else 0
+
+
 def finish_packages(note=lambda message: None):
     """Finish what an interrupted install left behind. True when nothing is left half done."""
     names = cut_short()
     if not names:
         return True
-    note("finishing %s" % ", ".join(names))
-    environment = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    titles = titles_of(names)
+    marker = repair_open(titles)
+    if marker is None:
+        return False            # another run of this helper is finishing them right now
     try:
-        subprocess.run(["sudo", "-n", "dpkg", "--configure"] + names, env=environment, timeout=900,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    left = cut_short()
-    if left:
-        note("still unfinished: %s" % ", ".join(left))
-    return not left
+        note("finishing %s" % ", ".join(names))
+        environment = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        started = time.time()
+        try:
+            subprocess.run(["sudo", "-n", "dpkg", "--configure"] + names, env=environment, timeout=FINISH_LIMIT,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        left = cut_short()
+        for name in names:      # an install that had to be finished here is one to do last next time
+            if name not in left:
+                remember_time(name, max(time.time() - started, SLOW), at_least=True)
+        if left:
+            note("still unfinished: %s" % ", ".join(left))
+        return not left
+    finally:
+        repair_close(marker)
+
+
+def brief(names):
+    """Those names in the room one line of the screen has."""
+    text = ", ".join(names)
+    return text if len(text) <= 22 or len(names) < 2 else "%s +%d" % (names[0], len(names) - 1)
+
+
+def being_finished():
+    """What is being finished right now ("Flint"), by this helper's own repair or by
+    somebody else's dpkg; "" when nothing is."""
+    what = repair_running()
+    if not what and package_work_running():
+        names = cut_short()
+        if names or pending_install():
+            what = brief(titles_of(names)) or "an app"
+    return what
+
+
+def wait_for_repair(say):
+    """An install that was cut short is being finished right now: wait for it and say
+    what for. An update started in those minutes used to fail with "the Store has an
+    unfinished transaction", which told the user nothing and invited switching the
+    device off in the middle of it. Returns "" once nothing is being finished, else
+    what still was when the waiting ran out."""
+    end = time.time() + WAIT_LIMIT
+    told = None
+    while True:
+        what = being_finished()
+        if not what or time.time() >= end:
+            return what
+        message = "Finishing %s first - don't switch off" % what
+        if message != told:
+            say(message)
+            told = message
+        time.sleep(WAIT_PAUSE)
+
+
+def finish_first(say):
+    """Before an update: see an install that was cut short through to its end, here or
+    by waiting for whoever is at it. Returns "" when none is under way any more, else
+    what still is."""
+    busy = wait_for_repair(say)
+    if busy:
+        return busy
+    names = cut_short()
+    if names and not package_work_running():
+        say("Finishing %s first - don't switch off" % brief(titles_of(names)))
+        finish_packages()
+        return wait_for_repair(say)     # another run got to them first: that one is waited for
+    return ""
 
 
 def heal():
@@ -844,12 +1045,30 @@ def heal():
             return 0
     except OSError:
         pass
-    if package_work_running() or store_work_running():
-        return 0
 
     def note(message):
         with open(HEAL_LOG, "a") as out:
             out.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
+
+    # Somebody else is installing: theirs to finish. This used to end here, and the
+    # next look was at the next start of the home screen; a device that was left on
+    # then stayed locked. Now it waits, one waiter at a time, and looks again.
+    if package_work_running() or store_work_running():
+        waiter = open(os.path.join(CACHE, "heal.lock"), "w")
+        try:
+            fcntl.flock(waiter, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            waiter.close()
+            return 0
+        with waiter:
+            end = time.time() + HEAL_WAIT
+            while package_work_running() or store_work_running():
+                if time.time() >= end:
+                    return 0
+                time.sleep(HEAL_PAUSE)
+            if nothing_to_heal():
+                return 0
+            note("another install has ended and left something unfinished")
 
     pending = pending_install()
     broken = cut_short()
@@ -920,7 +1139,11 @@ def wanted_updates(hero, uuids):
         if new:
             found[app["uuid"]] = hero.Update(app["uuid"], app.get("title") or package, package, have, new)
     own = getattr(hero, "SELF_PACKAGE", "")
-    return sorted(found.values(), key=lambda u: (u.package == own, u.title.lower()))   # 0Hero itself last
+    # 0Hero itself last. Before it, the apps known to take minutes (see slowness()):
+    # the quick ones are then done whatever happens during a long install, and the
+    # long one is what the screen shows at the point where patience runs out.
+    times = install_times()
+    return sorted(found.values(), key=lambda u: (u.package == own, slowness(u.package, times), u.title.lower()))
 
 
 def update_lock():
@@ -974,10 +1197,15 @@ def run_updates(uuids, password=None, authenticated=lambda: None):
     sys.path.insert(0, ZEROHERO_DIR)
     try:
         import zerohero_core as hero
-        if not package_work_running():
-            finish_packages(lambda message: log("STATUS " + message))
+        say = lambda message: log("STATUS " + message)
+        busy = finish_first(say)
+        if busy:
+            log("RESULT failed %s is still installing; try again in a few minutes" % busy)
+            return 3
         if hero.store_busy() and not hero.repair_pending():
-            log("RESULT failed the Store has an unfinished transaction")
+            left = brief(titles_of(cut_short()))
+            log("RESULT failed " + ("the install of %s could not be finished" % left if left
+                                    else "the Store has an unfinished transaction"))
             return 3
         if not hero.can_sudo():
             log("RESULT failed sudo asks for a password here; updates need it not to")
@@ -995,17 +1223,32 @@ def run_updates(uuids, password=None, authenticated=lambda: None):
             log("RESULT ok nothing to update")
             return 0
         total = len(wanted)
+        times = install_times()
+        started = {}
 
         def show(u):
             position = wanted.index(u) + 1
             if u.status == "working":
-                log("STATUS %d/%d %s %s" % (position, total, u.title, u.error or "%s -> %s" % (u.have, u.new)))
-            elif u.status == "done":
-                log("STATUS %d/%d %s updated" % (position, total, u.title))
-            elif u.status == "failed":
-                log("STATUS %d/%d %s FAILED: %s" % (position, total, u.title, u.error))
+                started.setdefault(u.package, time.time())
+                slow = slowness(u.package, times)
+                log("STATUS %d/%d %s %s%s" % (position, total, u.title, u.error or "%s -> %s" % (u.have, u.new),
+                                              " (~%d min)" % max(2, round(slow / 60.0)) if slow else ""))
+            elif u.status in ("done", "failed"):
+                if u.package in started:
+                    # A failure still says how long it takes at least (a time limit, a power cut).
+                    remember_time(u.package, time.time() - started.pop(u.package), at_least=u.status == "failed")
+                if u.status == "done":
+                    log("STATUS %d/%d %s updated" % (position, total, u.title))
+                else:
+                    log("STATUS %d/%d %s FAILED: %s" % (position, total, u.title, u.error))
 
         failed = list(hero.run_updates(wanted, show))
+        # An install script that ran out of time leaves its package half set up and
+        # every later update refused: finish it now rather than at the next start.
+        if failed and cut_short() and not package_work_running():
+            say("Finishing %s - don't switch off" % brief(titles_of(cut_short())))
+            if finish_packages() and hero.store_busy():
+                hero.repair_pending()
         # "Updated" has to mean updated: an install that reported success but left
         # the old version in place is a failure, and is said to be one.
         real = dpkg_versions(u.package for u in wanted)
