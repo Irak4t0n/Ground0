@@ -153,6 +153,9 @@ An app can say what it needs in its own `.desktop` file, and Ground0 then does t
 - From 0.2.18 the background work behind the home screen is much lighter. Building the list of categories and updates took about 1.2 seconds and 50 MB of memory on a Cardputer Zero with 150 apps; it now takes about half a second and 18 MB. The check for an interrupted install at every start went from about 1.1 seconds to a quarter of a second. What changed: the answers worked out from the two catalogs and from `dpkg` are kept next to the index and used again only while the file they came from is unchanged (which file, its size and its time are compared every time, and nothing is kept for a file written in the last two seconds); versions are ordered by Ground0 itself, by `dpkg`'s rules; and the helper starts without the parts of Python it does not use.
 - 0.2.18 also stops hiding an update whose version differs only in a word after the numbers (`0.1.2-m5stack1` to `0.1.2-m5stack2`, or `1.0` to `1.0a`). Those were taken for two spellings of one version, which is meant for cases like `1.0` and `1.0.0`.
 - From 0.2.18 the categories and updates work whatever text encoding the system is set to. On a system set to an older East Asian encoding (EUC-JP, Big5, GB2312, EUC-KR) the list could not be built at all, and under GB18030 it showed no updates and put most apps under "Other". UTF-8 systems, the usual case, were never affected.
+- From 0.2.19 an update check is no longer taken for an install. With an update checker installed that runs `apt-get -s upgrade` in the background (a simulation: it installs nothing and holds no lock), Ground0 saw "apt-get is running" and kept its hands off. On a busy Cardputer Zero that check ran for a quarter of an hour after each start, and for all that time an install that had been cut short was neither finished nor waited for: every update ended with "the Store has an unfinished transaction". Only a real install now counts (`dpkg`, or `apt` installing or removing something).
+- From 0.2.19 the screen says when an interrupted install is being finished. That happens by itself after a start and can take minutes (one app's install script was measured at nine), and until now nothing showed it, so the device looked idle and was switched off again in the middle. A notice names the app, and the foot of the home screen reads "Finishing install: <app> - don't switch off" until it is done. An update started in those minutes waits for it and says so, instead of failing; and when somebody else's install is running at the start, the repair waits for that to end instead of leaving things until the next start.
+- From 0.2.19 apps whose install takes minutes go last in a batch, with the time to expect in the status line ("~6 min"). Ground0 times each install on the device and goes by that (`~/.cache/ground0/install-times.json`); an install that had to be finished after an interruption counts as a slow one. The quick updates are then done whatever happens during the long one. A package that a failed install left half set up is finished at the end of the batch rather than at the next start.
 - Commands Ground0 reads from (`systemctl`, `nmcli`) are run in English, so a system set to another language behaves the same.
 
 ## Build
@@ -168,7 +171,7 @@ scons -j8
 export CardputerZero=y CONFIG_REPO_AUTOMATION=y
 scons -j8
 # package
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.18
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.19
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```

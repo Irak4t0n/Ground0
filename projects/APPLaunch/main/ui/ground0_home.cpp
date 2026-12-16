@@ -414,6 +414,7 @@ Ground0Home::Ground0Home(lv_obj_t *parent, IconLookup lookup)
     if (!root_) return;
     lv_obj_add_event_cb(root_, on_root_deleted, LV_EVENT_DELETE, this);
     status_timer_ = lv_timer_create(on_status_timer, 15000, this);
+    repair_timer_ = lv_timer_create(on_repair_timer, 2000, this);
     rebuild_tabs(saved_tab_);
     rebuild();
     update_status();
@@ -461,6 +462,8 @@ Ground0Home::~Ground0Home()
     radio_timer_ = nullptr;
     if (update_timer_) lv_timer_delete(update_timer_);
     update_timer_ = nullptr;
+    if (repair_timer_) lv_timer_delete(repair_timer_);
+    repair_timer_ = nullptr;
     if (quick_timer_) lv_timer_delete(quick_timer_);
     quick_timer_ = nullptr;
     if (root_) {
@@ -1066,14 +1069,26 @@ void Ground0Home::bind()
         }
     }
     set_label(chip_label_, tab_kind() == TabKind::Updates && !searching_ ? "Enter update" : "Enter open");
-    if (foot_label_) {
-        const char *hint = searching_
-            ? "type to filter  Tab next  Enter open  Esc close"
-            : grid_now()
-                ? "Tab lists  V fav  Space find  G list  T theme  Q quick"
-                : "Tab lists  V fav  Space find  G grid  T theme  Q quick";
-        set_label(foot_label_, hint);
+    paint_footer();
+}
+
+void Ground0Home::paint_footer()
+{
+    if (!foot_label_) return;
+    const ground0::Theme &t = ground0::theme();
+    if (!repairing_.empty() && !searching_) {
+        // In place of the key hints, for as long as it lasts: a toast is gone at the next key.
+        set_text_color(foot_label_, reads_on(t.accent2, t.foot) ? t.accent2 : t.foot_text);
+        set_label(foot_label_, ("Finishing install: " + repairing_ + " - don't switch off").c_str());
+        return;
     }
+    set_text_color(foot_label_, t.foot_text);
+    const char *hint = searching_
+        ? "type to filter  Tab next  Enter open  Esc close"
+        : grid_now()
+            ? "Tab lists  V fav  Space find  G list  T theme  Q quick"
+            : "Tab lists  V fav  Space find  G grid  T theme  Q quick";
+    set_label(foot_label_, hint);
 }
 
 void Ground0Home::bind_list()
@@ -1202,6 +1217,12 @@ void Ground0Home::move(int delta)
 Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
 {
     if (!root_) return Action::None;
+    if (repair_toast_ && item.key_state == KBD_KEY_PRESSED) {
+        // Read: the first key takes the notice off the status bar. The foot of the
+        // screen goes on saying it until the install is finished.
+        repair_toast_ = false;
+        launcher_toast().hide();
+    }
     if (asking_) return handle_ask_key(item);
     if (updating_) {
         // An update is running: keys wait. Esc stops waiting; the update itself carries on.
@@ -1537,6 +1558,7 @@ void Ground0Home::launch_update(const std::string *password)
     updating_ = true;
     update_ticks_ = 0;
     update_last_.clear();
+    repair_toast_ = false;          // the update's own lines take the notice's place
     launcher_toast().show_persistent("Updating...");
     if (!update_timer_) update_timer_ = lv_timer_create(on_update_timer, 800, this);
 }
@@ -1587,6 +1609,32 @@ void Ground0Home::on_update_timer(lv_timer_t *timer) noexcept
         }
     } catch (...) {
     }
+}
+
+void Ground0Home::on_repair_timer(lv_timer_t *timer) noexcept
+{
+    try {
+        auto *self = static_cast<Ground0Home *>(lv_timer_get_user_data(timer));
+        if (self) self->watch_repair();
+    } catch (...) {
+    }
+}
+
+void Ground0Home::watch_repair()
+{
+    std::string now = ground0::repair_running(cache_path("repair"));
+    if (now == repairing_) return;
+    const std::string before = std::move(repairing_);
+    repairing_ = std::move(now);
+    paint_footer();
+    if (repairing_.empty()) index_wanted_ = true;      // what it finished shows in the lists
+    // While an update runs, its own lines say what is being finished.
+    if (updating_ || asking_) return;
+    repair_toast_ = !repairing_.empty();
+    if (repair_toast_)
+        launcher_toast().show_persistent(("Finishing install: " + repairing_ + "\nKeep the device switched on").c_str());
+    else
+        launcher_toast().show(("Install finished: " + before).c_str());
 }
 
 // ------------------------------------------------------------ password panel

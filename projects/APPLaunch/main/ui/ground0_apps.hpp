@@ -42,4 +42,10 @@ inline constexpr char kFreeRadioApps[] =
     "lora-tunnel,quartermaster,camillia-launch,camillia,cap-lora-1262,pocket-lorascan,octet,meshterm,"
     "cardmesh,aprszero,plai,meshcore-zero,lora_decoder";
 
+// An install that was cut short is being finished by the helper right now: the
+// apps it is finishing ("Flint"), or "" when nothing is. The helper keeps the
+// file at `path` locked for as long as it works, and the lock is what counts: a
+// file left behind by a power cut says nothing.
+std::string repair_running(const std::string &path);
+
 } // namespace ground0

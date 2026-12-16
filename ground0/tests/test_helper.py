@@ -24,6 +24,8 @@ spec = importlib.util.spec_from_file_location("ground0_helper", HELPER)
 helper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helper)
 
+real_package_work = helper.package_work_running
+true_finish = helper.finish_packages
 helper.store_work_running = lambda: False     # whatever else runs on this machine is not the Store
 real_owners_function = helper.dpkg_owners
 helper.dpkg_owners = lambda paths: {}         # and its dpkg knows nothing of these made-up entries
@@ -199,8 +201,27 @@ helper.heal()
 check("a Store record seconds old is left alone", calls, [])
 os.utime(pending, (time.time() - 600, time.time() - 600))
 helper.store_work_running = lambda: True
+helper.HEAL_WAIT, helper.HEAL_PAUSE = 0.3, 0.05
 helper.heal()
 check("nothing is touched while the Store is at work", calls, [])
+# The Store's work ends while the repair waits: the repair then goes ahead. (It used
+# to give up at once, and nothing looked again until the home screen next started.)
+polls = []
+helper.store_work_running = lambda: polls.append(1) or len(polls) < 4
+helper.HEAL_WAIT = 30
+helper.heal()
+check("the repair waits for the Store's work to end and then acts", (calls, len(polls) >= 4), (["finish"], True))
+check("and says in its log why it came late", "another install has ended" in open(helper.HEAL_LOG).read(), True)
+del calls[:]
+os.remove(helper.HEAL_STAMP)
+# Two repairs do not both wait: the second finds the first one waiting and leaves.
+waiting = open(os.path.join(cache, "heal.lock"), "w")
+helper.fcntl.flock(waiting, helper.fcntl.LOCK_EX)
+helper.store_work_running = lambda: True
+began = time.time()
+helper.heal()
+check("a second repair does not queue up behind a waiting one", (calls, time.time() - began < 5), ([], True))
+waiting.close()
 helper.store_work_running = lambda: False
 helper.heal()
 check("an old Store record is acted on", (calls, os.path.exists(helper.HEAL_STAMP)), (["finish"], True))
@@ -416,6 +437,208 @@ check("a clean update reports ok", (helper.apply_updates({"u-good"}), open(helpe
 del os.environ["GROUND0_DETACHED"]
 helper.dpkg_versions = real_dpkg
 helper.finish_packages = real_finish
+
+# --- an update check is not an install -----------------------------------------
+# On a Cardputer Zero an update checker ran `apt-get -s upgrade` for a quarter of an
+# hour after a start. That was taken for an install in progress, so an install that
+# had been cut short was neither finished nor waited for, and every update failed
+# with "the Store has an unfinished transaction" until the next start.
+check("a simulated upgrade changes nothing", helper.apt_changes(["apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade"]), False)
+check("nor does one spelled out, or folded into other switches",
+      [helper.apt_changes(["apt-get"] + a) for a in (["--simulate", "dist-upgrade"], ["-qsy", "install", "x"], ["--dry-run", "remove", "x"])],
+      [False, False, False])
+check("a listing, a search and a refresh of the lists install nothing",
+      [helper.apt_changes(a) for a in (["apt", "list", "--upgradable"], ["apt", "show", "install"][:2], ["apt-get", "update"], ["apt-get"])],
+      [False, False, False, False])
+check("an install, an upgrade and a removal do",
+      [helper.apt_changes(a) for a in (["apt-get", "-y", "install", "/tmp/x.deb"], ["apt", "full-upgrade"], ["apt-get", "-y", "-o", "Dpkg::Use-Pty=0", "purge", "x"])],
+      [True, True, True])
+fake_bin = os.path.join(work, "stand-ins")
+os.makedirs(fake_bin)
+with open(os.path.join(fake_bin, "apt-get"), "w") as out:
+    out.write("#!/bin/sh\nsleep 60\n")
+os.chmod(os.path.join(fake_bin, "apt-get"), 0o755)
+
+
+def running_apt(*arguments):
+    process = subprocess.Popen([os.path.join(fake_bin, "apt-get")] + list(arguments), stderr=subprocess.DEVNULL)
+    for _ in range(100):        # until it shows under that name
+        if subprocess.run(["pgrep", "-x", "apt-get"], capture_output=True).returncode == 0:
+            break
+        time.sleep(0.05)
+    return process
+
+
+def stop(process):
+    subprocess.run(["pkill", "-P", str(process.pid)], capture_output=True)      # its sleep
+    process.kill()
+    process.wait()
+
+
+helper.package_work_running = real_package_work
+check("with no apt or dpkg about, no package work is seen", helper.package_work_running(), False)
+simulation = running_apt("-s", "-o", "Debug::NoLocking=1", "upgrade")
+check("a running update check is not package work", helper.package_work_running(), False)
+
+# The whole night in one go: a package was cut short, the checker is running, and
+# an update is asked for. It finishes the package and updates.
+state = {"cut": True, "finished": 0}
+helper.cut_short = lambda listing=None: ["flintpkg"] if state["cut"] else []
+helper.finish_packages = lambda note=None: state.update(cut=False, finished=state["finished"] + 1) or True
+stand_in.store_busy = lambda: state["cut"]
+stand_in.repair_pending = lambda: not state["cut"]
+stand_in.INSTALLED["good"] = "1.0"
+helper.dpkg_versions = lambda packages: dict(stand_in.INSTALLED)
+os.environ["GROUND0_DETACHED"] = "1"
+helper.WAIT_PAUSE = 0.05
+result = helper.apply_updates({"u-good"})
+lines = open(helper.LOG).read().splitlines()
+check("an update asked for while the checker runs finishes the cut-short package and goes ahead",
+      (result, state["finished"], lines[-1]), (0, 1, "RESULT ok 1 updated"))
+check("and says on the screen what it is finishing", "STATUS Finishing flintpkg first - don't switch off" in lines, True)
+stop(simulation)
+real_install = running_apt("-y", "install", "/tmp/other.deb")
+check("a real install by somebody else is package work", helper.package_work_running(), True)
+stop(real_install)
+
+# Somebody else is finishing it (the home screen's own repair): the update waits for
+# that, says what for, and then runs.
+import threading
+state.update(cut=True, finished=0)
+stand_in.INSTALLED["good"] = "1.0"
+other = helper.repair_open(["Flint"])
+check("the repair says what it is finishing", (other is not None, helper.repair_running()), (True, "Flint"))
+check("a second repair cannot start beside it", helper.repair_open(["Flint"]), None)
+
+
+def repair_ends():
+    time.sleep(0.6)
+    state["cut"] = False
+    helper.repair_close(other)
+
+
+threading.Thread(target=repair_ends).start()
+began = time.time()
+result = helper.apply_updates({"u-good"})
+lines = open(helper.LOG).read().splitlines()
+check("an update started during a repair waits for it and then runs",
+      (result, state["finished"], time.time() - began > 0.5, lines[-1]), (0, 0, True, "RESULT ok 1 updated"))
+check("and says what it is waiting for", "STATUS Finishing Flint first - don't switch off" in lines, True)
+check("nothing is left marked as being finished", helper.repair_running(), "")
+# The marker of a repair that a power cut ended is a file nobody holds: it says nothing.
+with open(helper.REPAIR, "w") as out:
+    out.write("Flint\n")
+check("a marker left behind by a power cut is not a repair", (helper.repair_running(), helper.being_finished()), ("", ""))
+# A repair that outlasts the wait: the update says so, in words that say what to do.
+state.update(cut=True, finished=0)
+other = helper.repair_open(["Flint"])
+helper.WAIT_LIMIT = 0.3
+result = helper.apply_updates({"u-good"})
+check("a repair that outlasts the wait is named, with what to do",
+      (result, open(helper.LOG).read().splitlines()[-1]), (3, "RESULT failed Flint is still installing; try again in a few minutes"))
+helper.repair_close(other)
+helper.WAIT_LIMIT = 3600
+# A package whose install script fails every time: said as that, by name.
+helper.finish_packages = lambda note=None: False
+result = helper.apply_updates({"u-good"})
+check("a package that cannot be finished is named",
+      (result, open(helper.LOG).read().splitlines()[-1]), (3, "RESULT failed the install of flintpkg could not be finished"))
+state["cut"] = False
+
+# --- the real finishing step, with a stand-in for sudo --------------------------
+with open(os.path.join(fake_bin, "sudo"), "w") as out:
+    out.write("#!/bin/sh\necho \"$@\" >> %s\nsleep 0.8\n: > %s\n" % (os.path.join(work, "sudo-calls"), os.path.join(work, "configured")))
+os.chmod(os.path.join(fake_bin, "sudo"), 0o755)
+saved_path = os.environ["PATH"]
+os.environ["PATH"] = fake_bin + os.pathsep + saved_path
+registry({"apps": [{"uuid": "u-flint", "title": "Flint  Dashboard", "version": "2", "download": {"package": "flintpkg"}}]})
+helper.cut_short = lambda listing=None: [] if os.path.exists(os.path.join(work, "configured")) else ["flintpkg", "unknownpkg"]
+helper.finish_packages = true_finish
+seen = []
+watcher = threading.Thread(target=lambda: [seen.append(helper.repair_running()) or time.sleep(0.1) for _ in range(6)])
+watcher.start()
+notes = []
+check("finishing reports success once dpkg has configured them", helper.finish_packages(notes.append), True)
+watcher.join()
+check("while it runs, the screen can read which apps, by the names the user knows", "Flint Dashboard, unknownpkg" in seen, True)
+check("and nothing once it has ended", helper.repair_running(), "")
+check("dpkg was asked to configure exactly those", open(os.path.join(work, "sudo-calls")).read().split()[-4:],
+      ["dpkg", "--configure", "flintpkg", "unknownpkg"])
+check("a package that had to be finished is remembered as a slow one",
+      (helper.slowness("flintpkg") >= helper.SLOW, helper.slowness("unknownpkg") >= helper.SLOW), (True, True))
+os.environ["PATH"] = saved_path
+os.remove(os.path.join(work, "configured"))
+os.remove(helper.TIMES)
+
+# --- slow installs go last -------------------------------------------------------
+check("an ordinary package is not slow, one known to be is", (helper.slowness("good", {}), helper.slowness("flint", {})), (0, 360))
+check("what this device measured counts for more than what is known from elsewhere",
+      (helper.slowness("flint", {"flint": 40}), helper.slowness("good", {"good": 400})), (0, 400))
+helper.remember_time("good", 12.7)
+helper.remember_time("bad", 500)
+helper.remember_time("bad", 200, at_least=True)
+check("an install that failed says how long it takes at least, and does not shorten a longer time on record",
+      helper.install_times(), {"good": 12, "bad": 500})
+helper.remember_time("bad", 200)
+check("a completed one replaces the time", helper.install_times()["bad"], 200)
+with open(helper.TIMES, "w") as out:
+    out.write('{"good": "soon", "bad": -4, "fake": 300, "odd": [1]}')
+check("a damaged record of times is read for what it holds", helper.install_times(), {"fake": 300})
+with open(helper.TIMES, "w") as out:
+    out.write("not json")
+check("or for nothing", (helper.install_times(), helper.slowness("fake")), ({}, 0))
+os.remove(helper.TIMES)
+check("names too long for one line are shortened", (helper.brief(["Flint"]), helper.brief(["Flint Dashboard", "Other App", "Third"])),
+      ("Flint", "Flint Dashboard +2"))
+
+have(u_good=("good", "1.0"), u_fake=("fake", "1.0"), u_bad=("bad", "1.0"))
+helper.remember_time("bad", 400)
+stand_in.INSTALLED.update(good="1.0", fake="1.0", bad="1.0")
+stand_in.store_busy = lambda: False
+stand_in.repair_pending = lambda: True
+helper.finish_packages = lambda note=None: True
+helper.cut_short = lambda listing=None: []
+check("a package that took minutes last time is put after the quick ones",
+      [u.title for u in helper.wanted_updates(stand_in, {"u-good", "u-fake", "u-bad"})], ["Fake", "Good", "Bad"])
+os.remove(helper.TIMES)
+check("with nothing on record the order is by name", [u.title for u in helper.wanted_updates(stand_in, {"u-good", "u-fake", "u-bad"})],
+      ["Bad", "Fake", "Good"])
+helper.remember_time("fake", 400)
+helper.remember_time("bad", 100)
+helper.apply_updates({"u-good", "u-fake", "u-bad"})
+lines = open(helper.LOG).read().splitlines()
+check("the screen says that the slow one takes a while", [l for l in lines if "3/3 Fake 1.0" in l], ["STATUS 3/3 Fake 1.0 -> 2.0 (~7 min)"])
+times = helper.install_times()
+check("each install is timed; one that failed at once keeps the longer time on record",
+      (sorted(times), times["good"] < 5, times["fake"] < 5, times["bad"]), (["bad", "fake", "good"], True, True, 100))
+# An install script that ran out of time leaves the package half set up: it is finished
+# at the end of the batch, not at the next start.
+state.update(cut=True, finished=0)
+helper.cut_short = lambda listing=None: ["bad"] if state["cut"] and state.get("after") else []
+helper.finish_packages = lambda note=None: state.update(cut=False, finished=state["finished"] + 1) or True
+real_run = stand_in.run_updates
+
+
+def run_and_cut(ups, on_change):
+    failed = real_run(ups, on_change)
+    state["after"] = True
+    return failed
+
+
+stand_in.run_updates = run_and_cut
+stand_in.INSTALLED.update(good="1.0", fake="1.0", bad="1.0")
+helper.apply_updates({"u-good", "u-bad"})
+lines = open(helper.LOG).read().splitlines()
+check("a package a failed install left half set up is finished at the end of the batch",
+      (state["finished"], "STATUS Finishing bad - don't switch off" in lines, lines[-1]), (1, True, "RESULT failed 1 of 2 failed: Bad"))
+stand_in.run_updates = real_run
+state.pop("after")
+del os.environ["GROUND0_DETACHED"]
+helper.dpkg_versions = real_dpkg
+helper.finish_packages = real_finish
+helper.cut_short = lambda listing=None: []
+helper.package_work_running = lambda: False
+os.remove(helper.TIMES)
 
 # --- the list and the updater decide from the same facts -----------------------
 # An app stayed in the Updates list for good when the list offered an update that
