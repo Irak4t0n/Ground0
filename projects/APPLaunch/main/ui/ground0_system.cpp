@@ -99,7 +99,14 @@ bool hdmi_connected()
 
 const char *const kLeanArgv[] = {"systemctl", "is-enabled", "lightdm.service", nullptr};
 // Two lines: the radio switch, then the network name (empty when not connected).
-const char *const kWifiArgv[] = {"sh", "-c", "nmcli -t -f WIFI general; iwgetid -r", nullptr};
+// iwgetid is quick but comes from wireless-tools, which not every system image
+// has; without it NetworkManager's own list of networks says which one is in use.
+const char *const kWifiArgv[] = {
+    "sh", "-c",
+    "nmcli -t -f WIFI general; "
+    "if command -v iwgetid >/dev/null 2>&1; then iwgetid -r; "
+    "else nmcli -t -f ACTIVE,SSID device wifi list --rescan no 2>/dev/null | sed -n 's/^yes://p' | head -n 1 | sed 's/\\\\:/:/g'; fi",
+    nullptr};
 
 Switch lean_from(const std::string &answer)
 {

@@ -34,6 +34,21 @@ TEST_CASE("desktop exec policy validates allowlisted commands")
 }
 
 #if !defined(_WIN32)
+TEST_CASE("Ground0: a bare name is accepted when that program is installed in a system folder")
+{
+    using cp0_desktop_exec_policy::evaluate;
+
+    CHECK(evaluate("env").allowed);                 // /usr/bin/env
+    CHECK(evaluate("env --flag value").allowed);
+    CHECK(!evaluate("no-such-program-ground0").allowed);
+    CHECK(evaluate("no-such-program-ground0").reason == "executable name is not allowlisted");
+    CHECK(!evaluate("-env").allowed);
+    CHECK(!evaluate("..").allowed);
+    CHECK(!evaluate("env; reboot").allowed);        // the other rules still come first
+}
+#endif
+
+#if !defined(_WIN32)
 TEST_CASE("desktop exec policy requires an executable file path")
 {
     using cp0_desktop_exec_policy::evaluate;

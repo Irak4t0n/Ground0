@@ -49,6 +49,20 @@ Result reject(const char *reason)
     return {false, reason};
 }
 
+// Ground0: a Store app whose launcher entry names its program without a folder
+// ("Exec=cardbmx") was refused as "not allowlisted", so the app was installed and
+// never appeared on the home screen. Such a name is accepted when a program of
+// that name is installed in one of the system's own program folders. These are
+// fixed here, not read from PATH, and only root can put a file in them - as only
+// root can install the launcher entry itself.
+bool installed_program(const std::string &name)
+{
+    if (name.empty() || name[0] == '-' || name[0] == '.') return false;
+    for (const char *folder : {"/usr/local/bin", "/usr/bin", "/bin", "/usr/local/games", "/usr/games"})
+        if (file_executable(std::string(folder) + "/" + name)) return true;
+    return false;
+}
+
 } // namespace
 
 Result evaluate(const char *exec)
@@ -69,7 +83,8 @@ Result evaluate(const char *exec)
     const bool allowed =
         std::find(std::begin(kAllowedNames), std::end(kAllowedNames), token) !=
         std::end(kAllowedNames);
-    return allowed ? Result{true, {}} : reject("executable name is not allowlisted");
+    if (allowed || installed_program(token)) return Result{true, {}};
+    return reject("executable name is not allowlisted");
 }
 
 } // namespace cp0_desktop_exec_policy
