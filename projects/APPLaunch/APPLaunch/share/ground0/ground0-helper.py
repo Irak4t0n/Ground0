@@ -88,6 +88,7 @@ STORE_STATE = os.environ.get("GROUND0_STORE_STATE") or os.path.join(HOME, ".loca
 APPS_DIR = os.environ.get("GROUND0_APPS_DIR", "/usr/share/APPLaunch/applications")
 REGISTRY_URL = "https://cardputerzero.github.io/generated/registry.json"
 REGISTRY_MAX_AGE = 6 * 3600
+REGISTRY_LIMIT = 16 * 1024 * 1024     # bytes; the catalog is a few megabytes
 STORE_BIN = os.environ.get("GROUND0_STORE_BIN") or "/usr/share/APPLaunch/bin/M5CardputerZero-AppStore"
 STORE_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "cardputerzero-appstore")
 ZEROHERO_DIR = os.environ.get("GROUND0_ZEROHERO_DIR") or "/usr/share/APPLaunch/apps/zerohero"
@@ -103,6 +104,16 @@ DESKTOP_CATEGORY = [  # first match wins
     ("Education", "Education"), ("Security", "Security"), ("Settings", "System Tools"),
     ("System", "System Tools"), ("Utility", "System Tools"),
 ]
+
+
+def plain(text, limit=200):
+    """One line of ordinary text out of what a catalog, a package or another program
+    handed over. A title is somebody else's text: with a line break in it, it could
+    write a line of its own into the update log ("RESULT ok", "ASK password"), which
+    the home screen would act on; with control codes in it, it could redraw a
+    terminal. Anything that is not a printable character becomes a blank."""
+    cleaned = "".join(c if c.isprintable() else " " for c in str(text))
+    return " ".join(cleaned.split())[:limit]
 
 
 def vtuple(v):
@@ -397,9 +408,18 @@ def registry(allow_fetch=True):
     if not fresh and allow_fetch:
         tmp = REGISTRY_CACHE + ".part"
         try:
-            subprocess.run(["curl", "-fsSL", "--retry", "2", "--max-time", "40", "-o", tmp, REGISTRY_URL],
+            # HTTPS only, also after a redirect, and no more than the catalog can
+            # reasonably be: a server that answers with something endless must not be
+            # able to fill the card or the memory of a 350 MB device.
+            subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                            "--max-filesize", str(REGISTRY_LIMIT), "--retry", "2", "--max-time", "40",
+                            "-o", tmp, REGISTRY_URL],
                            check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            json.load(open(tmp))          # refuse a truncated download
+            if os.path.getsize(tmp) > REGISTRY_LIMIT:
+                raise ValueError("catalog too large")
+            with open(tmp, encoding="utf-8", errors="replace") as source:
+                if not catalog_apps(json.load(source)):     # truncated, or not a catalog at all
+                    raise ValueError("not a catalog")
             os.replace(tmp, REGISTRY_CACHE)
         except Exception:
             try:
@@ -590,8 +610,10 @@ def build_index():
         if not category:
             wanted = f.get("Categories", "")
             category = next((ours for theirs, ours in DESKTOP_CATEGORY if theirs in wanted), "Other")
-        clean = lambda s: str(s).replace("\t", " ").replace("\n", " ")
-        lines.append("\t".join(clean(x) for x in (f["Exec"], category, uuid, have, new, f.get("Name", ""))))
+        # Exec is matched to the launcher's own reading character for character, so only
+        # what would break the line is taken out of it. The rest is text to show.
+        exec_line = f["Exec"].replace("\t", " ").replace("\n", " ").replace("\r", " ")
+        lines.append("\t".join([exec_line] + [plain(x) for x in (category, uuid, have, new, f.get("Name", ""))]))
 
     text = "\n".join(lines) + "\n"
     try:
@@ -607,8 +629,10 @@ def build_index():
 
 
 def log(message):
+    """One message, one line: the home screen reads this file a line at a time and
+    acts on how a line begins (see plain())."""
     with open(LOG, "a") as out:
-        out.write(message.rstrip("\n") + "\n")
+        out.write(plain(message, 400) + "\n")
 
 
 SECRET_WAIT = 30          # seconds the two ends of a hand-over wait for each other
@@ -867,8 +891,8 @@ def titles_of(packages):
         known = {}
     for package in packages:
         title = known.get(package, {}).get("title")
-        title = " ".join(title.split()) if isinstance(title, str) else ""
-        names.append(title[:24] if title else package[:24])
+        title = plain(title, 24) if isinstance(title, str) else ""
+        names.append(title or plain(package, 24))
     return names
 
 
@@ -1137,7 +1161,9 @@ def wanted_updates(hero, uuids):
             continue
         new = store.update_for(uuid, package, have)
         if new:
-            found[app["uuid"]] = hero.Update(app["uuid"], app.get("title") or package, package, have, new)
+            title = app.get("title")
+            title = plain(title, 60) if isinstance(title, str) else ""
+            found[app["uuid"]] = hero.Update(app["uuid"], title or package, package, have, new)
     own = getattr(hero, "SELF_PACKAGE", "")
     # 0Hero itself last. Before it, the apps known to take minutes (see slowness()):
     # the quick ones are then done whatever happens during a long install, and the

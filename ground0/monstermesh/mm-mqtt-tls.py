@@ -12,9 +12,14 @@ import mqtt_relay
 
 CFG = mqtt_relay.load_config()
 HOST, PORT = CFG["host"], int(CFG["port"])
-verified = ssl.create_default_context()
-unverified = ssl.create_default_context(); unverified.check_hostname = False; unverified.verify_mode = ssl.CERT_NONE
-state = {"ctx": verified, "said": False}
+# The broker has to prove it is the broker. This used to carry on unverified when its
+# certificate did not check out, which is exactly what a stand-in on the same Wi-Fi
+# would present, and the node's MQTT login goes through here. MM_MQTT_INSECURE=1 is
+# for a broker of your own with a certificate nobody else signed.
+CONTEXT = ssl.create_default_context()
+if os.environ.get("MM_MQTT_INSECURE") == "1":
+    CONTEXT.check_hostname = False
+    CONTEXT.verify_mode = ssl.CERT_NONE
 
 async def pipe(r, w):
     try:
@@ -30,13 +35,10 @@ async def pipe(r, w):
 
 async def handle(cr, cw):
     try:
-        try:
-            ur, uw = await asyncio.wait_for(asyncio.open_connection(HOST, PORT, ssl=state["ctx"], server_hostname=HOST), 20)
-        except ssl.SSLCertVerificationError:
-            # Same allowance the MonsterMesh relay itself makes for this broker.
-            state["ctx"] = unverified
-            print("[mqtt-tls] broker certificate could not be verified; continuing encrypted but unverified", flush=True)
-            ur, uw = await asyncio.wait_for(asyncio.open_connection(HOST, PORT, ssl=unverified, server_hostname=HOST), 20)
+        ur, uw = await asyncio.wait_for(asyncio.open_connection(HOST, PORT, ssl=CONTEXT, server_hostname=HOST), 20)
+    except ssl.SSLCertVerificationError as e:
+        print("[mqtt-tls] refused: the broker's certificate did not check out (%s)" % (e.verify_message or "not trusted"), flush=True)
+        cw.close(); return
     except Exception as e:
         print("[mqtt-tls] broker not reachable: %s" % type(e).__name__, flush=True)
         cw.close(); return

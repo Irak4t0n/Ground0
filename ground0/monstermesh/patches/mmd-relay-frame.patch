@@ -1,0 +1,15 @@
+--- a/src/daemon/MeshSerial.cpp
++++ b/src/daemon/MeshSerial.cpp
+@@ -401,7 +401,11 @@
+                                 ((uint32_t)hdr[2]<<8)|hdr[3];
+             uint16_t payLen   = ((uint16_t)hdr[4]<<8)|hdr[5];
+ 
+-            uint8_t payload[256] = {};
++            // Ground0: payLen is read off the pipe and can be anything up to
++            // 65535, so the buffer holds that much. It was 256 bytes, and one
++            // long frame from the relay (an MQTT packet can carry any length)
++            // wrote past the end of it.
++            static uint8_t payload[65536];
+             ssize_t np = read(relayRxFd_, payload, payLen);
+             if (np < (ssize_t)payLen) break;  // partial
+ 

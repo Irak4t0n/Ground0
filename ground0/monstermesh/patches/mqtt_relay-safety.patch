@@ -1,0 +1,28 @@
+--- a/tools/mqtt_relay.py
++++ b/tools/mqtt_relay.py
+@@ -271,6 +271,12 @@
+     stdout_lock = threading.Lock()
+ 
+     def emit(from_node: int, payload: bytes):
++        # Ground0: a mesh packet carries at most 240 bytes. MQTT can deliver any
++        # length, and the daemon's frame has a 16-bit length field: longer ones
++        # are not passed on.
++        if len(payload) > 244:
++            log(f"dropped an over-long packet ({len(payload)} bytes) from 0x{from_node & 0xFFFFFFFF:08X}")
++            return
+         frame = struct.pack(">IH", from_node & 0xFFFFFFFF, len(payload)) + payload
+         with stdout_lock:
+             sys.stdout.buffer.write(frame)
+@@ -291,7 +297,11 @@
+         client.username_pw_set(cfg["user"], cfg["pass"])
+     if cfg["tls"]:
+         client.tls_set()          # default system CA store
+-        client.tls_insecure_set(True)  # firmware uses setInsecure(); match it
++        # Ground0: the broker's certificate has to be for the broker's name. This was
++        # switched off ("firmware uses setInsecure(); match it"), which let anyone on
++        # the same network stand in for the broker and be handed its login.
++        # MM_MQTT_INSECURE=1 puts the old behaviour back for a broker of your own.
++        client.tls_insecure_set(os.environ.get("MM_MQTT_INSECURE") == "1")
+     client.reconnect_delay_set(min_delay=1, max_delay=30)
+ 
+     def on_connect(cl, userdata, flags, rc, *a):

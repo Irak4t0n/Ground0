@@ -47,3 +47,27 @@ Broker details are read from `mqtt_relay.py`'s own configuration (or
 Seen working on one device: cap on (packet reached the broker), cap off (same),
 and switching both ways. Not yet tested: a second player's packet arriving, and
 LoRa between two radios.
+
+## Ground0's fixes to the daemon and its relay
+
+The daemon and the relays are GoatsAndMonkeys' code, pinned as a submodule and left
+as published. Three fixes are applied on top when the package is built
+(`patches/`), until they are in his repository:
+
+- `mmd-relay-frame.patch`: the daemon read a frame from its relay into a 256-byte
+  buffer whatever length the frame claimed (up to 65535). MQTT delivers packets of
+  any length, so one long packet on the MonsterMesh topic stopped the daemon.
+- `mmd-beacon-bounds.patch`: a daycare beacon's party count (0 to 255, from the
+  sender) indexed six party slots as it came, and names were read without an end.
+- `mqtt_relay-safety.patch`: the relay passes on nothing longer than a mesh packet,
+  and checks that the broker's certificate is for the broker's name (that check was
+  switched off).
+
+The TLS doorway (`mm-mqtt-tls.py`) no longer carries on unverified when the broker's
+certificate does not check out. For a broker of your own with a self-signed
+certificate, set `MM_MQTT_INSECURE=1` for both services
+(`systemctl --user edit ground0-monstermesh ground0-mm-mqtt-tls`).
+
+`sh ground0/tests/test-monstermesh.sh` builds the daemon with the address checker
+and feeds it those frames.
+

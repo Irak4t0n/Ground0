@@ -1,0 +1,17 @@
+--- a/src/daemon/MonsterMeshDaemon.cpp
++++ b/src/daemon/MonsterMeshDaemon.cpp
+@@ -468,6 +468,14 @@
+         DaycareBeacon beacon;
+         memcpy(&beacon, pkt.payload, sizeof(DaycareBeacon));
+         beacon.nodeId = pkt.fromNode;  // override with actual sender node ID
++        // Ground0: every field of a beacon is another node's say-so. A party
++        // count above 6 was used as it came to index the six party slots, and
++        // names without an end were read on past their fields.
++        if (beacon.partyCount > 6) beacon.partyCount = 6;
++        beacon.shortName[sizeof(beacon.shortName) - 1] = '\0';
++        beacon.gameName[sizeof(beacon.gameName) - 1] = '\0';
++        for (int i = 0; i < 6; i++)
++            beacon.pokemon[i].nickname[sizeof(beacon.pokemon[i].nickname) - 1] = '\0';
+ 
+         LOG_INFO("MonsterMeshDaemon: beacon from 0x%08X (%s-%s, %d pkmn)",
+                  beacon.nodeId, beacon.shortName, beacon.gameName, beacon.partyCount);

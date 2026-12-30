@@ -47,7 +47,8 @@ if [ -n "$MMD" ]; then
     install -m 0755 "$MM/mm-run" "$MM/mm-node-mqtt.py" "$MM/mm-mqtt-tls.py" "$D/"
     install -m 0755 "$TOOLS/mesh_relay.py" "$TOOLS/mqtt_relay.py" "$TOOLS/setup_mm_channel.py" "$RELAY_TCP" "$D/"
     patch -s "$D/setup_mm_channel.py" "$MM/setup_mm_channel-keep-name.patch"
-    rm -f "$D/setup_mm_channel.py.orig"
+    patch -s "$D/mqtt_relay.py" "$MM/patches/mqtt_relay-safety.patch" || { echo "mqtt_relay patch does not apply"; exit 2; }
+    rm -f "$D/setup_mm_channel.py.orig" "$D/mqtt_relay.py.orig"
     install -D -m 0644 "$MM/ground0-monstermesh.service" "$ROOT/usr/lib/systemd/user/ground0-monstermesh.service"
     install -D -m 0644 "$MM/ground0-mm-mqtt-tls.service" "$ROOT/usr/lib/systemd/user/ground0-mm-mqtt-tls.service"
 fi

@@ -105,7 +105,9 @@ std::string path()
     if (const char *config = std::getenv("XDG_CONFIG_HOME"))
         if (config[0] == '/') return std::string(config) + "/ground0/settings";
     const char *home = std::getenv("HOME");
-    return std::string(home && home[0] ? home : "/tmp") + "/.config/ground0/settings";
+    // No home folder: nowhere to keep settings. Not /tmp, which is shared: a settings
+    // file there could be put in place by anyone on the device.
+    return std::string(home && home[0] == '/' ? home : "/nonexistent") + "/.config/ground0/settings";
 }
 
 std::string get(const std::string &key, const std::string &fallback)

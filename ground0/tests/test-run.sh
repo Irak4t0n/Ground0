@@ -37,7 +37,17 @@ printf '4000\n4001\n4002\n4003\n' > "$T/rt/ground0-starts"
 check "an older version's file does not confuse it" "$(start 4005)" ground0
 : > "$T/home/.off"; mkdir -p "$T/home/.config/ground0"; : > "$T/home/.config/ground0/disabled"
 check "switched off means the stock launcher" "$(start 5000)" stock
-rm "$T/home/.config/ground0/disabled"; rm "$T/stock"
+rm "$T/home/.config/ground0/disabled"
+# No runtime folder of its own: nothing is counted, and nothing is written into /tmp
+# (a shared folder, where anyone could have put a "fallback" file or a link).
+sed -e 's#/run/user/$(id -u)#'"$T/none#" "$T/run" > "$T/run-nort"
+nort() { echo "$1" > "$T/now"; env -u XDG_RUNTIME_DIR PATH="$T:$PATH" HOME="$T/home" sh "$T/run-nort"; }
+before=$(ls /tmp | grep -c '^ground0-')
+for t in 6000 6001 6002 6003 6004 6005; do last=$(nort $t); done
+check "without a runtime folder Ground0 still starts, however often" "$last" ground0
+check "and nothing was written to the shared temporary folder" "$(ls /tmp | grep -c '^ground0-')" "$before"
+check "the wrapper has no path into /tmp left" "$(grep -v '^#' "$HERE/../packaging/files/ground0-run" | grep -c '/tmp')" 0
+rm "$T/stock"
 check "without a stock launcher Ground0 always starts" "$(start 5001; start 5002; start 5003; start 5004; start 5005; start 5006 | tail -1)" "ground0
 ground0
 ground0
