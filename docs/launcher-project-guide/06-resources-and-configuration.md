@@ -19,7 +19,7 @@ cp0_lvgl_file.cpp / sdl_lvgl_file.cpp
         +-- Audio: /usr/share/APPLaunch/share/audio/...
         +-- Fonts: /usr/share/APPLaunch/share/font/...
         +-- applications: /usr/share/APPLaunch/applications
-        +-- Special paths such as keyboard_device / keyboard_map / lock_file
+        +-- Special paths such as keyboard_device / keyboard_map
 ```
 
 Common wrapper functions for pages are located in `projects/APPLaunch/main/ui/ui_app_page.hpp`:
@@ -88,8 +88,7 @@ Core rules:
 | Input | Output |
 | --- | --- |
 | `applications` | `/usr/share/APPLaunch/applications` |
-| `lock_file` | `/tmp/M5CardputerZero-APPLaunch_fcntl.lock` |
-| `keyboard_device` | `/dev/input/by-path/platform-3f804000.i2c-event` |
+| `keyboard_device` | Non-empty `APPLAUNCH_LINUX_KEYBOARD_DEVICE`, then `LV_LINUX_KEYBOARD_DEVICE`; otherwise the first existing non-rejected built-in candidate (I2C `/dev/input/by-path/platform-3f804000.i2c-event`, then SPI `/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event`). When no candidate exists, the first non-rejected candidate (the historical I2C path when none was rejected) |
 | `keyboard_map` | `/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map` |
 | `*.png` / `*.gif` / `*.jpg` / `*.jpeg` / `*.svg` | `share/images/<file>` |
 | `*.wav` / `*.mp3` / `*.ogg` | `/usr/share/APPLaunch/share/audio/<file>` |
@@ -97,6 +96,10 @@ Core rules:
 | Other strings | Returned unchanged |
 
 The current device-side image rule returns a relative path such as `share/images/<file>`, while audio and fonts return absolute paths under `/usr/share/APPLaunch/...`. Page code should follow the existing `img_path("xxx.png")` convention and not mix multiple root directories.
+
+The page UI lock (screen token) path is not resolved through `cp0_file_path()`: APPLaunch's own `projects/APPLaunch/main/ui/launcher_ui_lock.{hpp,cpp}` resolves it with `launcher_ui_lock::default_lock_path()` (base name `kDefaultLockFileName` = `M5CardputerZero-APPLaunch_fcntl.lock`). Resolution order (C6): `$XDG_RUNTIME_DIR/<name>` when that is an absolute writable directory, then `/run/user/<euid>/<name>` when writable, then legacy `/tmp/<name>` only when neither runtime directory is usable (one-time `[UI_LOCK]` fallback warning). The device user service sets `XDG_RUNTIME_DIR=/run/user/1000`, so the default path there is `/run/user/1000/M5CardputerZero-APPLaunch_fcntl.lock`; `/tmp/...` is only a compatibility fallback. `default_lock_path()` re-reads the environment on every call; `launcher_ui_lock::instance()` resolves it once. The path is per-user, so writers running as another user must pass `--lock /run/user/<uid>/<name>`. External programs/scripts should use `ui_lock.py` (`scripts/ui_lock.py` in a checkout; on device `/usr/share/APPLaunch/bin/ui_lock.py`, mode 0755, installed by the APPLaunch `.deb`; `path` prints the resolved path, `status` probes, `hold` holds, `run -- <cmd>` holds while running, forwards SIGINT/SIGTERM/SIGHUP/SIGQUIT, waits up to 5 s grace then kills the child, releases only after child exit, and returns child status or `128+signal`); `ui_lock.py path` (device: `python3 /usr/share/APPLaunch/bin/ui_lock.py path`) is the preferred way to locate the file in scripts. `cp0_lvgl` implements no UI lock and has no `lock_file` special path.
+
+`keyboard_device` names only the built-in keyboard. A non-empty `APPLAUNCH_LINUX_KEYBOARD_DEVICE` wins over `LV_LINUX_KEYBOARD_DEVICE`; with neither set, the launcher picks the first existing candidate (I2C first, SPI fallback) and skips candidates that libinput rejected as not a keyboard or could not add. If no candidate exists yet and none was rejected, `cp0_file_path("keyboard_device")` and the external-app runner keep returning the historical I2C path; when I2C was rejected the fallback is the first non-rejected candidate (the first candidate if all were rejected). External USB/Bluetooth keyboards are off by default and are discovered through udev only after `external_keyboard` (Settings → Keyboard → External) is enabled.
 
 ### 3.2 SDL Implementation `sdl_lvgl_file.cpp`
 
@@ -106,7 +109,7 @@ Special names are still kept under SDL:
 
 ```cpp
 if (file == "applications") return root_path + "/applications";
-if (file == "keyboard_device") return "/dev/input/by-path/platform-3f804000.i2c-event";
+if (file == "keyboard_device") return hal_path_keyboard_device() ? hal_path_keyboard_device() : "";
 if (file == "keyboard_map") return "/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map";
 ```
 
@@ -120,22 +123,29 @@ The C interface is declared in `ext_components/cp0_lvgl/include/cp0_lvgl_app.h`:
 const char *cp0_file_path_c(const char *file);
 ```
 
-The implementation uses a `thread_local std::unordered_map<std::string, std::string>` cache:
+The implementation uses a `thread_local std::unordered_map<std::string, std::string>` cache for ordinary keys and resolves `keyboard_device` on every call:
 
 ```cpp
 extern "C" const char *cp0_file_path_c(const char *file)
 {
-    static thread_local std::unordered_map<std::string, std::string> paths;
-    std::string key = file ? std::string(file) : std::string();
-    auto it = paths.find(key);
-    if (it == paths.end()) {
-        it = paths.emplace(key, cp0_file_path(key)).first;
-    }
-    return it->second.c_str();
+    return cp0::invoke_c_api_or("", [file] {
+        std::string key = file ? std::string(file) : std::string();
+        if (key == "keyboard_device") {
+            static thread_local std::string keyboard_device_path;
+            keyboard_device_path = cp0_file_path(key);
+            return keyboard_device_path.c_str();
+        }
+        static thread_local std::unordered_map<std::string, std::string> paths;
+        auto it = paths.find(key);
+        if (it == paths.end()) {
+            it = paths.emplace(key, cp0_file_path(key)).first;
+        }
+        return it->second.c_str();
+    });
 }
 ```
 
-Therefore, the returned `const char *` is stable within the thread and can be passed directly to LVGL style or image APIs. If saving the pointer across threads, prefer saving a `std::string` instead.
+Except for `keyboard_device`, the returned `const char *` is stable within the thread and can be passed directly to LVGL style or image APIs. Each `keyboard_device` call rewrites a thread-local string with the latest resolution, so its pointer is valid only until the next same-thread lookup; copy it to a `std::string` if it must be kept. Saving pointers across threads should also use `std::string` instead.
 
 ## 4. Image, Audio, and Font Usage Examples
 
@@ -306,11 +316,14 @@ These entries come from `BUILTIN_APPS[]` in `projects/APPLaunch/main/ui/builtin_
 | --- | --- | --- |
 | `brightness` | `UISetupPage`, `ext_components/cp0_lvgl/src/commount.cpp` | Backlight brightness value; restored at startup and written by the settings page |
 | `volume` | `UISetupPage`, `commount.cpp` | System volume; restored at startup and written by the settings page |
-| `dark_time` | `settings_screen_timeout_page.*`, `ui_screensaver.cpp` | Idle lock timeout: `0/10/30/60/300` seconds, default `30`; `0` disables automatic locking only |
+| `dark_time` | `settings_screen_timeout_page.*`, `ui_screensaver.cpp` | Idle lock timeout: `0/10/30/60/120/180/300` seconds, default `30`; `0` disables automatic locking only |
+| `lockscreen_pin` | `settings_lock_pin_page.*`, `model/lockscreen_pin.*`, `ui_screensaver.cpp` | Optional 6-digit lock-screen PIN, default off/empty. Stored in `~/.config/cardputerzero/config.json` as `v1$<32 hex salt>$<64 hex sha256>`. Invalid or unreadable configuration means off; changing or turning it off requires the current PIN. Interface lock only: remove or clear the key over SSH/SD and restart, or reflash, to recover a forgotten PIN |
 | `bt_named_only` | Bluetooth settings | Whether to show only named Bluetooth devices; defaults to `1` |
+| `bt_power` | Bluetooth settings, `launcher_bluetooth_power.cpp` | Persisted adapter power choice (`0/1`); written by the settings page and re-applied after startup, leaving BlueZ's default power-on alone when absent |
+| `external_keyboard` | Settings → Keyboard → External (`settings_external_keyboard.cpp`), `commount.cpp`, `cp0_lvgl_config.cpp`, `cp0_lvgl_keyboard.c` | Whether external USB/Bluetooth keyboards are enabled; defaults to `0` (off). Toggles take effect within about 0.5 s and persist across reboots |
 | `run_as_user` | `cp0_process_commands.cpp`, `cp0_sudo_async.cpp` | User configuration for dropping privileges in external processes / PTY commands |
 
-`extport_usb` and `extport_5vout` are GPIO names passed to `cp0_signal_settings_api`, not configuration-file keys.
+`extport_usb` and `extport_5vout` are legacy GPIO aliases for `cp0_signal_settings_api` (aliases of `GROVE5V` and `EXT5V`), not configuration-file keys; the current ExtPort rails are `ext_5v_out` / `grove_5v_out_uart` / `grove_5v_out_iic` / `qwiic_out` (all four on CardputerQ, the first two on legacy boards). ExtPort switches are not persisted: `init_lvgl_saved_settings()` drives every output off on startup.
 
 ### 7.3 Temporary Business Inputs
 
@@ -327,8 +340,10 @@ The following are mostly in-memory page state and are not persisted by default:
 - `launcher_app_registry_set_enabled()`: saves configurable `app_*` toggles and restores the previous value when saving fails.
 - `settings_brightness_com::write()`: applies and saves brightness.
 - `settings_dark_time_com::write()` in `settings_screen_timeout_page.cpp`: saves `dark_time` via `SetInt` and `Save`, restoring the previous value on failure. `ui_screensaver.cpp` reads it for idle locking; manual TAB hold remains available with Never selected.
+- `LvSettingLockPinPage` in `settings_lock_pin_page.*` with `LockPinSettingsModel`: Settings -> Screen -> Lock PIN sets a new PIN twice, or verifies the current PIN before changing or turning it off. Saves `lockscreen_pin` through `SetManyAndSave` asynchronously; turning it off writes an empty value. `ui_screensaver.cpp` reloads the key at startup and on every lock entry.
 - `Speaker::apply_value()`: writes system volume and saves `volume`.
 - `Bluetooth::toggle_named_only()`: saves `bt_named_only`.
+- `external_keyboard_api()`: saves `external_keyboard` via `SetManyAndSave`; defaults to off.
 
 Example:
 

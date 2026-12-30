@@ -7,6 +7,7 @@
 #include "settings_static_info_page.hpp"
 #include "settings_fonts.hpp"
 #include "settings_storage_model.hpp"
+#include "model/board_info_model.hpp"
 
 #include "cp0_font_service.hpp"
 #include "input_keys.h"
@@ -223,7 +224,7 @@ void LvSettingStaticInfoPage3::create_ui(lv_obj_t *parent)
     }
 
     const lv_font_t *hint_font = settings_fonts::sans(12, LV_FREETYPE_FONT_STYLE_BOLD);
-    add_label(scroll_body_ ? "UP/DOWN: scroll   ESC: back" : "ESC: back",
+    add_label(scroll_body_ ? "UP/DOWN/PgUp/PgDn: scroll  ESC: back" : "ESC: back",
               metric(LayoutMetric::ContentX),
               metric(LayoutMetric::FooterY),
               0x46DC87,
@@ -307,14 +308,11 @@ void LvSettingStaticInfoPage3::keyboard_event_cb(lv_event_t *event)
     auto *self = static_cast<LvSettingStaticInfoPage3 *>(lv_event_get_user_data(event));
     auto *item = static_cast<const key_item *>(lv_event_get_param(event));
     if (!self || !item || item->key_state != KBD_KEY_REPEATED) return;
-    // The shared Cardputer keyboard reports the physical F/X keys for
-    // navigation, so repeated navigation is matched by key_code.
-    switch (item->key_code) {
-    case KEY_F:
+    const uint32_t semantic = item->semantic_key ? item->semantic_key : item->key_code;
+    switch (semantic) {
     case KEY_UP:
         self->handle_repeated_key(KEY_UP);
         break;
-    case KEY_X:
     case KEY_DOWN:
         self->handle_repeated_key(KEY_DOWN);
         break;
@@ -384,17 +382,36 @@ std::unique_ptr<DComponens::LvglComponensBase> settings_storage_page_factory(
     const NodeIter &page_node,
     std::function<void()> on_back)
 {
-    const SettingsStorageInfo storage = SettingsStorageModel::read();
+    const bool cardputer_q =
+        launcher_board_info::board_type() == launcher_board_info::BoardType::CardputerQ;
+    SettingsStorageInfo storage = SettingsStorageModel::read();
+    std::string label = "SD card";
+    if (!storage.valid && cardputer_q) {
+        storage = SettingsStorageModel::read_internal();
+        label = "Internal storage";
+    }
     settings_t12b::about_help::Content content{"Storage", {}};
     if (storage.valid) {
         content.lines = {
-            "SD card",
+            label,
             "Total: " + SettingsStorageModel::format_bytes(storage.total_bytes),
             "Available: " + SettingsStorageModel::format_bytes(storage.available_bytes),
         };
     } else {
-        content.lines = {"SD card information unavailable."};
+        content.lines = {label + " information unavailable."};
     }
+    return std::make_unique<LvSettingStaticInfoPage3>(
+        parent, page_node, std::move(on_back), std::move(content));
+}
+
+std::unique_ptr<DComponens::LvglComponensBase> settings_board_page_factory(
+    lv_obj_t *parent,
+    const NodeIter &page_node,
+    std::function<void()> on_back)
+{
+    settings_t12b::about_help::Content content{"Board", launcher_board_info::cached_compatible_lines()};
+    if (content.lines.empty()) content.lines = {"Board information unavailable."};
+    content.lines.push_back(launcher_board_info::board_name());
     return std::make_unique<LvSettingStaticInfoPage3>(
         parent, page_node, std::move(on_back), std::move(content));
 }

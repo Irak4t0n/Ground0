@@ -117,8 +117,9 @@ The project is mainly developed in a Linux environment and is also compatible wi
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-pip build-essential pkg-config libffi-dev libsdl2-dev libfreetype6-dev
+sudo apt install python3 python3-pip build-essential pkg-config libffi-dev libsdl2-dev libfreetype6-dev libglib2.0-dev
 sudo apt install libcurl4-openssl-dev
+# libglib2.0-dev provides gio-2.0, required by the ext_components/cp0_lvgl Bluetooth/rfkill tests
 
 pip3 install parse scons requests tqdm
 pip3 install setuptools-rust paramiko scp
@@ -343,8 +344,9 @@ Run on the device (using Framebuffer):
 export LV_LINUX_FBDEV_DEVICE=/dev/fb0
 ./dist/M5CardputerZero-APPLaunch
 
-# Specify the keyboard input device
-export LV_LINUX_KEYBOARD_DEVICE=/dev/input/by-path/platform-3f804000.i2c-event
+# The built-in keyboard defaults to the first existing I2C then SPI node; set
+# APPLAUNCH_LINUX_KEYBOARD_DEVICE or LV_LINUX_KEYBOARD_DEVICE only to override it.
+# External USB/Bluetooth keyboards stay off until Settings -> Keyboard -> External is enabled.
 ./dist/M5CardputerZero-APPLaunch
 ```
 

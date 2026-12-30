@@ -19,7 +19,7 @@ cp0_lvgl_file.cpp / sdl_lvgl_file.cpp
         +-- Audio: /usr/share/APPLaunch/share/audio/...
         +-- Fonts: /usr/share/APPLaunch/share/font/...
         +-- applications: /usr/share/APPLaunch/applications
-        +-- Special paths such as keyboard_device / keyboard_map / lock_file
+        +-- Special paths such as keyboard_device / keyboard_map
 ```
 
 ページ向けの共通ラッパー関数は `projects/APPLaunch/main/ui/ui_app_page.hpp` にあります。
@@ -88,8 +88,7 @@ constexpr const char *kAppRoot = "/usr/share/APPLaunch";
 | Input | Output |
 | --- | --- |
 | `applications` | `/usr/share/APPLaunch/applications` |
-| `lock_file` | `/tmp/M5CardputerZero-APPLaunch_fcntl.lock` |
-| `keyboard_device` | `/dev/input/by-path/platform-3f804000.i2c-event` |
+| `keyboard_device` | 空でない `APPLAUNCH_LINUX_KEYBOARD_DEVICE`、次に `LV_LINUX_KEYBOARD_DEVICE`。どちらも未設定なら、拒否されていない内蔵候補のうち存在する先頭（I2C `/dev/input/by-path/platform-3f804000.i2c-event`、次に SPI `/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event`）。候補が存在しない場合は拒否されていない最初の候補（拒否された候補が無ければ従来の I2C パス） |
 | `keyboard_map` | `/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map` |
 | `*.png` / `*.gif` / `*.jpg` / `*.jpeg` / `*.svg` | `share/images/<file>` |
 | `*.wav` / `*.mp3` / `*.ogg` | `/usr/share/APPLaunch/share/audio/<file>` |
@@ -97,6 +96,10 @@ constexpr const char *kAppRoot = "/usr/share/APPLaunch";
 | その他の文字列 | そのまま返す |
 
 現在のデバイス側画像ルールは `share/images/<file>` のような相対パスを返します。一方、音声とフォントは `/usr/share/APPLaunch/...` 配下の絶対パスを返します。ページコードでは既存の `img_path("xxx.png")` という慣例に従い、複数のルートディレクトリを混在させないでください。
+
+ページ UI ロック（スクリーントークン）のパスは `cp0_file_path()` では解決しません。APPLaunch 自身の `projects/APPLaunch/main/ui/launcher_ui_lock.{hpp,cpp}` が `launcher_ui_lock::default_lock_path()` で解決します（ベース名 `kDefaultLockFileName` = `M5CardputerZero-APPLaunch_fcntl.lock`）。解決順（C6）は `$XDG_RUNTIME_DIR/<name>`（絶対かつ書き込み可能なディレクトリ）→ `/run/user/<euid>/<name>`（書き込み可能時）→ 旧 `/tmp/<name>`（両方使えない場合のみ、一度だけ `[UI_LOCK]` 警告）。デバイスのユーザーサービスは `XDG_RUNTIME_DIR=/run/user/1000` で動くため、既定パスは `/run/user/1000/M5CardputerZero-APPLaunch_fcntl.lock` です。`/tmp/...` は互換フォールバックにすぎません。`default_lock_path()` は呼び出しごとに環境を読み直し、`launcher_ui_lock::instance()` は初回のみ解決します。パスはユーザーごとに分かれるため、別ユーザーの書き込み側は `--lock /run/user/<uid>/<name>` を渡します。外部プログラム/スクリプトは `ui_lock.py`（チェックアウトでは `scripts/ui_lock.py`、デバイスの APPLaunch `.deb` では `/usr/share/APPLaunch/bin/ui_lock.py` に 0755；`path` で解決パスを表示、`status` で探査、`hold` で保持、`run -- <cmd>` で保持しながら実行し、SIGINT/SIGTERM/SIGHUP/SIGQUIT を子プロセスグループへ転送して最大 5 秒の猶予後に強制終了、子終了後にのみ解放して子ステータスまたは `128+signal` を返す）を使ってください。`ui_lock.py path`（デバイス: `python3 /usr/share/APPLaunch/bin/ui_lock.py path`）の出力はスクリプトでのロックファイル特定に使えます。`cp0_lvgl` は UI ロックを実装せず、`lock_file` 特殊パスも持ちません。
+
+`keyboard_device` は内蔵キーボードだけを指します。空でない `APPLAUNCH_LINUX_KEYBOARD_DEVICE` が `LV_LINUX_KEYBOARD_DEVICE` より優先され、どちらも未設定なら存在する候補の先頭（I2C 優先、SPI フォールバック）を選び、libinput がキーボードではないと判定した候補や追加できなかった候補はスキップします。候補がまだ無く拒否された候補も無い場合、`cp0_file_path("keyboard_device")` と外部アプリランナーは従来の I2C パスを返します。I2C が拒否された場合は拒否されていない最初の候補を返し、すべて拒否された場合は最初の候補を返します。外付け USB / Bluetooth キーボードは既定で無効で、`external_keyboard`（Settings → Keyboard → External）を有効にした場合だけ udev で検出されます。
 
 ### 3.2 SDL 実装 `sdl_lvgl_file.cpp`
 
@@ -106,7 +109,7 @@ SDL 実装は `ext_components/cp0_lvgl/src/sdl/sdl_lvgl_file.cpp` にありま�
 
 ```cpp
 if (file == "applications") return root_path + "/applications";
-if (file == "keyboard_device") return "/dev/input/by-path/platform-3f804000.i2c-event";
+if (file == "keyboard_device") return hal_path_keyboard_device() ? hal_path_keyboard_device() : "";
 if (file == "keyboard_map") return "/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map";
 ```
 
@@ -120,22 +123,29 @@ C インターフェースは `ext_components/cp0_lvgl/include/cp0_lvgl_app.h` �
 const char *cp0_file_path_c(const char *file);
 ```
 
-実装では `thread_local std::unordered_map<std::string, std::string>` キャッシュを使います。
+実装では通常のキーに `thread_local std::unordered_map<std::string, std::string>` キャッシュを使い、`keyboard_device` は呼び出しごとに再解決します。
 
 ```cpp
 extern "C" const char *cp0_file_path_c(const char *file)
 {
-    static thread_local std::unordered_map<std::string, std::string> paths;
-    std::string key = file ? std::string(file) : std::string();
-    auto it = paths.find(key);
-    if (it == paths.end()) {
-        it = paths.emplace(key, cp0_file_path(key)).first;
-    }
-    return it->second.c_str();
+    return cp0::invoke_c_api_or("", [file] {
+        std::string key = file ? std::string(file) : std::string();
+        if (key == "keyboard_device") {
+            static thread_local std::string keyboard_device_path;
+            keyboard_device_path = cp0_file_path(key);
+            return keyboard_device_path.c_str();
+        }
+        static thread_local std::unordered_map<std::string, std::string> paths;
+        auto it = paths.find(key);
+        if (it == paths.end()) {
+            it = paths.emplace(key, cp0_file_path(key)).first;
+        }
+        return it->second.c_str();
+    });
 }
 ```
 
-そのため、返される `const char *` は同じスレッド内では安定しており、LVGL の style API や image API に直接渡せます。スレッドをまたいでポインタを保存する場合は、代わりに `std::string` として保存してください。
+`keyboard_device` を除き、返される `const char *` は同じスレッド内では安定しており、LVGL の style API や image API に直接渡せます。`keyboard_device` は呼び出しごとにスレッドローカル文字列を最新の解決結果で書き換えるため、返却ポインタは同じスレッドで次に検索するまで有効です。保持する必要がある場合はすぐに `std::string` へコピーしてください。スレッドをまたいでポインタを保存する場合も `std::string` として保存してください。
 
 ## 4. 画像、音声、フォントの使用例
 
@@ -293,11 +303,14 @@ cp0_signal_config_api({"Save"}, save_callback);
 | --- | --- | --- |
 | `brightness` | `UISetupPage`, `ext_components/cp0_lvgl/src/commount.cpp` | バックライト輝度値。起動時に復元され、設定ページから書き込まれる |
 | `volume` | `UISetupPage`, `commount.cpp` | システム音量。起動時に復元され、設定ページから書き込まれる |
-| `dark_time` | `settings_screen_timeout_page.*`, `ui_screensaver.cpp` | 自動ロックまでの待機時間：`0/10/30/60/300` 秒、既定値 `30`。`0` は自動ロックだけを無効にする |
+| `dark_time` | `settings_screen_timeout_page.*`, `ui_screensaver.cpp` | 自動ロックまでの待機時間：`0/10/30/60/120/180/300` 秒、既定値 `30`。`0` は自動ロックだけを無効にする |
+| `lockscreen_pin` | `settings_lock_pin_page.*`, `model/lockscreen_pin.*`, `ui_screensaver.cpp` | 任意の 6 桁ロック画面 PIN。既定は無効/空。共有 `~/.config/cardputerzero/config.json` に `v1$<32 桁 16 進 salt>$<64 桁 16 進 SHA-256>` で保存。不正または読み取れない設定は無効扱い。変更・無効化には現在の PIN が必要。画面ロックのみで、忘れた場合は SSH/SD カードでキーを削除・空にして再起動、または再書き込み |
 | `bt_named_only` | Bluetooth 設定 | 名前のある Bluetooth デバイスだけを表示するか。既定値は `1` |
+| `bt_power` | Bluetooth 設定、`launcher_bluetooth_power.cpp` | アダプタ電源の選択を永続化する値（`0/1`）。設定ページが書き込み、起動後に再適用する。未設定時は BlueZ の既定の電源投入動作をそのまま使う |
+| `external_keyboard` | Settings → Keyboard → External（`settings_external_keyboard.cpp`）、`commount.cpp`、`cp0_lvgl_config.cpp`、`cp0_lvgl_keyboard.c` | 外付け USB / Bluetooth キーボードを有効にするか。既定値は `0`（無効）。切り替えは約 0.5 秒で反映され、保存すると再起動後も維持される |
 | `run_as_user` | `cp0_process_commands.cpp`, `cp0_sudo_async.cpp` | 外部プロセス / PTY コマンドで権限を下げる際のユーザー設定 |
 
-`extport_usb` と `extport_5vout` は `cp0_signal_settings_api` に渡す GPIO 名であり、設定ファイルの key ではありません。
+`extport_usb` と `extport_5vout` は旧 `cp0_signal_settings_api` の GPIO 別名（`GROVE5V`、`EXT5V` の別名）であり、設定ファイルの key ではありません。現在の ExtPort は `ext_5v_out` / `grove_5v_out_uart` / `grove_5v_out_iic` / `qwiic_out` の四系統です（CardputerQ は四系統、旧ボードは前二系統が有効）。ExtPort スイッチは永続化されません。`init_lvgl_saved_settings()` は起動のたびに全出力をオフにします。
 
 ### 7.3 一時的な業務入力
 
@@ -314,8 +327,10 @@ cp0_signal_config_api({"Save"}, save_callback);
 - `launcher_app_registry_set_enabled()`: 設定可能な `app_*` を保存し、失敗時は以前の値を復元します。
 - `settings_brightness_com::write()`: 輝度を適用、保存します。
 - `settings_screen_timeout_page.cpp` の `settings_dark_time_com::write()`: `SetInt` と `Save` で `dark_time` を保存し、失敗時は以前の値に戻します。`ui_screensaver.cpp` が自動ロック用に読み取ります。Never でも TAB 長押しによる手動ロックは有効です。
+- `settings_lock_pin_page.*` の `LvSettingLockPinPage` と `LockPinSettingsModel`: Settings -> Screen -> Lock PIN は新しい PIN を 2 回入力し、変更・無効化の前に現在の PIN を確認します。`SetManyAndSave` で `lockscreen_pin` を非同期に保存し、無効化時は空文字を書き込みます。`ui_screensaver.cpp` は起動時とロック画面に入るたびに再読み込みします。
 - `Speaker::apply_value()`: システム音量を書き込み、`volume` を保存します。
 - `Bluetooth::toggle_named_only()`: `bt_named_only` を保存します。
+- `external_keyboard_api()`: `SetManyAndSave` で `external_keyboard` を保存します。既定値は無効です。
 
 例:
 

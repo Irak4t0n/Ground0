@@ -250,8 +250,8 @@ Type=Application
 Returning from non-terminal external apps depends on these behaviors:
 
 - If the child process exits normally, APPLaunch calls `launch_page_->show_home_screen()` to restore the home screen and input group.
-- On the device, holding ESC for about 3 seconds sends SIGTERM to the external app process group; if it still has not exited after another 3 seconds, SIGKILL is sent.
-- `cp0_process_exec_blocking()` pauses the Launcher keyboard thread so the external program can read evdev input directly.
+- On the device, holding ESC (built-in or external) for about 3 seconds sends SIGTERM to the external app process group; if it still has not exited after another 3 seconds, SIGKILL is sent.
+- `cp0_process_exec_blocking()` stops delivering keys to the Launcher while the external program runs; the keyboard thread keeps polling and handling hotplug when external keyboards are enabled, and the external program reads evdev input directly.
 
 ### 3.4 Dynamic Refresh
 
@@ -297,10 +297,11 @@ If you add a `bin/` directory or scripts, make sure scripts have execute permiss
 Key rules in the device-side `ext_components/cp0_lvgl/src/cp0/cp0_lvgl_file.cpp`:
 
 - `cp0_file_path("applications")` -> `/usr/share/APPLaunch/applications`
-- `cp0_file_path("lock_file")` -> `/tmp/M5CardputerZero-APPLaunch_fcntl.lock`
 - Image extensions `png/gif/jpg/jpeg/svg` -> `share/images/<file>`
 - Audio extensions `wav/mp3/ogg` -> `/usr/share/APPLaunch/share/audio/<file>`
 - Font extensions `ttf/otf` -> `/usr/share/APPLaunch/share/font/<file>`
+
+The page UI lock (screen token) path is not a `cp0_file_path()` key: APPLaunch's own `projects/APPLaunch/main/ui/launcher_ui_lock.{hpp,cpp}` resolves it with `launcher_ui_lock::default_lock_path()` (base name `M5CardputerZero-APPLaunch_fcntl.lock`; `$XDG_RUNTIME_DIR/<name>` first, then `/run/user/<euid>/<name>`, then legacy `/tmp/<name>` with a one-time `[UI_LOCK]` warning). The device service's default path is `/run/user/1000/M5CardputerZero-APPLaunch_fcntl.lock`; the runtime path is per-user, so writers running as another user must pass `--lock /run/user/<uid>/<name>`. `cp0_lvgl` implements no UI lock; external programs/scripts should use `ui_lock.py` (`scripts/ui_lock.py` in a checkout; on device `/usr/share/APPLaunch/bin/ui_lock.py`, mode 0755, installed by the APPLaunch `.deb`; commands `python3 /usr/share/APPLaunch/bin/ui_lock.py ...`) with `path`/`status`/`hold`/`run`. It holds the lock with `O_CLOEXEC` (background children never inherit it), checks `fstat`/`stat` after acquiring and reopens/retries when the path inode was replaced (bounded 16 attempts), and in `run` holds the token in the parent while the child runs, forwards SIGINT/SIGTERM/SIGHUP/SIGQUIT, waits up to 5 s grace then kills the child, releases only after the child exits, and returns the child status or `128+signal`. Raw `exec 9>>...; flock 9` is still valid but needs `9>&-` and post-`flock` inode verification/reopen handling. Releasing the token auto-resumes APPLaunch through its C2 blocking-flock waiter + `cp0_lvgl_wake()` when the runner observed the busy token; a holder taken while APPLaunch is idle/deep asleep (or a takeover that starts and finishes between gate probes) is not observed, so releasing it does not wake the launcher — press a key or call `cp0_lvgl_wake()`. A `status` probe can transiently report locked with APPLaunch itself as holder because the launcher holds the token around each frame; the busy log/`status()` holder PID is the initial busy transition and stays fixed across a chained holder until release; in deep sleep/idle the token is unlocked. For generic lock-file diagnostics, `CheckLock` (C8, `cp0_lock_probe`) detects POSIX record locks and `flock` and returns 0/>0/-1; the C wrapper allows `holder_pid == NULL`, native Windows SDL2 returns -1, and only the CMake emulator Win32/web HAL stubs return 0; it is not the UI-lock ownership primitive.
 
 On SDL2, `sdl_lvgl_file.cpp` infers the asset root from the executable directory, current working directory, and `APPLaunch/share`, then converts paths relative to the current working directory for convenient development-host runs.
 
@@ -396,6 +397,6 @@ Configuration reads and writes report results through `cp0_signal_config_api` ca
 | SDL2 builds successfully | `CONFIG_DEFAULT_FILE=linux_x86_sdl2_config_defaults.mk scons -j8 --implicit-deps-changed` |
 | Device cross build succeeds | `CONFIG_DEFAULT_FILE=linux_x86_cross_cp0_config_defaults.mk scons -j8 --implicit-deps-changed` |
 | Icons display correctly | Check logs for `set panel icon missing/unreadable` |
-| Page can return home | Built-in page calls `navigate_home()` on ESC; external page exits itself or returns on long ESC press |
+| Page can return home | Built-in page calls `navigate_home()` on ESC; external page exits itself or returns on a long ESC press (built-in or external) |
 | `.desktop` is loaded | Filename ends in `.desktop` and contains `[Desktop Entry]`, `Name`, and `Exec` |
 | Settings are saved | Check whether the corresponding key is written to `/var/lib/applaunch/settings` |

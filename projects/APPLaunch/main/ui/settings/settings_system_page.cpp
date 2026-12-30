@@ -11,6 +11,7 @@
 #include "hal_lvgl_bsp.h"
 #include "input_keys.h"
 #include "keyboard_input.h"
+#include "launcher_platform.hpp"
 #include "settings_about_info_model.hpp"
 #include "settings_software_model.hpp"
 #include "settings_http_worker.hpp"
@@ -1000,6 +1001,8 @@ enum class SoftwareDialogOption
 struct LvSettingUpdatePage3::State
 {
     settings_system::UpdateAction action = settings_system::UpdateAction::UpdateLauncher;
+    settings_system::UpdateEntryAccess update_access =
+        settings_system::UpdateEntryAccess::Available;
     uint64_t generation = 1;
     bool request_pending = false;
     bool poll_pending = false;
@@ -1374,7 +1377,9 @@ void render_update_page(LvSettingUpdatePage3 *page)
 
     std::string summary = "APPLaunch " + std::string(launcher_version());
     uint32_t summary_color = 0xECECEC;
-    if (state->check.launcher_available) {
+    const auto update_access = state->update_access;
+    if (settings_system::update_entry_allows_launcher_update(update_access) &&
+        state->check.launcher_available) {
         const std::string installed = state->check.launcher_installed.empty()
             ? std::string(launcher_version()) : state->check.launcher_installed;
         summary = "APPLaunch " + installed + " -> " + state->check.launcher_version;
@@ -1384,7 +1389,7 @@ void render_update_page(LvSettingUpdatePage3 *page)
     set_label_color(state->summary, summary_color);
 
     if (state->hint) {
-        const char *hint = "ENTER: check   ESC: back";
+        const char *hint = settings_system::update_entry_hint(update_access);
         if (state->dialog_open)
             hint = "";
         else if (state->request_pending || state->update_pending)
@@ -2141,6 +2146,11 @@ void start_software_check(LvSettingUpdatePage3 *page)
 {
     if (!page || !page->state_) return;
     auto *state = page->state_.get();
+    if (!settings_system::update_entry_allows_check(state->update_access)) {
+        state->status = settings_system::update_entry_status(state->update_access);
+        render_update_page(page);
+        return;
+    }
     if (state->request_pending || state->update_pending || state->leaving) return;
 
     close_dialog(page);
@@ -2248,6 +2258,11 @@ void start_launcher_update(LvSettingUpdatePage3 *page)
 {
     if (!page || !page->state_) return;
     auto *state = page->state_.get();
+    if (!settings_system::update_entry_allows_launcher_update(state->update_access)) {
+        state->status = settings_system::update_entry_status(state->update_access);
+        render_update_page(page);
+        return;
+    }
     if (state->request_pending || state->update_pending || state->leaving) return;
 
     page->advance_async_generation();
@@ -2316,6 +2331,11 @@ void start_apps_update(LvSettingUpdatePage3 *page)
 {
     if (!page || !page->state_) return;
     auto *state = page->state_.get();
+    if (!settings_system::update_entry_allows_app_update(state->update_access)) {
+        state->status = settings_system::update_entry_status(state->update_access);
+        render_update_page(page);
+        return;
+    }
     if (state->request_pending || state->update_pending || state->leaving) return;
 
     close_dialog(page);
@@ -2535,12 +2555,11 @@ void software_keyboard_event_cb(lv_event_t *event)
     if (!page || !page->state_ || !item || item->key_state != KBD_KEY_REPEATED) return;
 
     uint32_t key = 0;
-    switch (item->key_code) {
-    case KEY_F:
+    const uint32_t semantic = item->semantic_key ? item->semantic_key : item->key_code;
+    switch (semantic) {
     case KEY_UP:
         key = KEY_UP;
         break;
-    case KEY_X:
     case KEY_DOWN:
         key = KEY_DOWN;
         break;
@@ -2565,6 +2584,20 @@ void update_key_event(LvSettingUpdatePage3 *page, lv_event_t *event)
     const uint32_t key = lv_event_get_key(event);
     auto *state = page->state_.get();
     if (!state) return;
+
+    if (!settings_system::update_entry_allows_check(state->update_access)) {
+        if (key == LV_KEY_ESC || key == LV_KEY_LEFT) {
+            cancel_update(page, true);
+        } else if (key == LV_KEY_UP) {
+            scroll_body_by(page, LvSettingUpdatePage3::metric(
+                                       LvSettingUpdatePage3::LayoutMetric::ScrollStep));
+        } else if (key == LV_KEY_DOWN) {
+            scroll_body_by(page, -LvSettingUpdatePage3::metric(
+                                        LvSettingUpdatePage3::LayoutMetric::ScrollStep));
+        }
+        lv_event_stop_processing(event);
+        return;
+    }
 
     if (state->dialog_open) {
         if (state->progress_bar || state->apps_updating || state->launcher_update) {
@@ -2605,6 +2638,10 @@ LvSettingUpdatePage3::LvSettingUpdatePage3(lv_obj_t *parent,
     : state_(std::make_unique<State>())
 {
     state_->action = action;
+    const launcher_platform::ProductPlatformInspection platform =
+        launcher_platform::inspect_product_platform();
+    state_->update_access = settings_system::update_entry_access(
+        platform.policy == launcher_platform::ProductPlatformPolicy::CardputerQ);
     if (page_node.node &&
         (page_node->label == "System update" || page_node->label == "Check system"))
         state_->action = settings_system::UpdateAction::CheckSystem;
@@ -2659,6 +2696,10 @@ void LvSettingUpdatePage3::create_ui(lv_obj_t *parent)
 {
     if (!parent || !state_) return;
     using LayoutMetric = LvSettingUpdatePage3::LayoutMetric;
+    const bool updates_locked =
+        !settings_system::update_entry_allows_check(state_->update_access);
+    if (updates_locked)
+        state_->status = settings_system::update_entry_status(state_->update_access);
     ComponensObj = lv_obj_create(parent);
     if (!ComponensObj) return;
     configure_page(ComponensObj,
@@ -2739,6 +2780,16 @@ void LvSettingUpdatePage3::create_ui(lv_obj_t *parent)
             lv_obj_remove_flag(separator, LV_OBJ_FLAG_SCROLLABLE);
         }
 
+        if (updates_locked) {
+            add_text("Software updates",
+                     settings_fonts::sans(12, LV_FREETYPE_FONT_STYLE_BOLD),
+                     0x58A6FF, false);
+            add_text(settings_system::update_entry_body(state_->update_access),
+                     settings_fonts::sans(12), 0xF2F2F2, true);
+        }
+
+        // CardputerQ keeps updates locked but still lists the installed
+        // software; the list must not depend on update access.
         add_text("Installed software", settings_fonts::sans(12, LV_FREETYPE_FONT_STYLE_BOLD),
                  0x58A6FF, false);
 

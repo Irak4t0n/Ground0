@@ -250,8 +250,8 @@ Type=Application
 非ターミナル外部アプリからの復帰は次の挙動に依存します。
 
 - 子プロセスが正常終了すると、APPLaunch は `launch_page_->show_home_screen()` を呼んでホーム画面と入力グループを復元します。
-- デバイス上では ESC を約 3 秒押し続けると外部アプリのプロセスグループへ SIGTERM を送ります。さらに 3 秒後も終了していなければ SIGKILL が送られます。
-- `cp0_process_exec_blocking()` は Launcher のキーボードスレッドを一時停止し、外部プログラムが evdev 入力を直接読めるようにします。
+- デバイス上では内蔵または外付け ESC を約 3 秒押し続けると外部アプリのプロセスグループへ SIGTERM を送ります。さらに 3 秒後も終了していなければ SIGKILL が送られます。
+- `cp0_process_exec_blocking()` は Launcher へのキー配信を停止し、キーボードスレッドはポーリングを続け、外付けキーボードが有効なときは抜き差しも処理します。外部プログラムは evdev 入力を直接読みます。
 
 ### 3.4 動的更新
 
@@ -297,10 +297,11 @@ applications_load: skip ... (duplicate Exec)
 デバイス側 `ext_components/cp0_lvgl/src/cp0/cp0_lvgl_file.cpp` の主要ルール:
 
 - `cp0_file_path("applications")` -> `/usr/share/APPLaunch/applications`
-- `cp0_file_path("lock_file")` -> `/tmp/M5CardputerZero-APPLaunch_fcntl.lock`
 - 画像拡張子 `png/gif/jpg/jpeg/svg` -> `share/images/<file>`
 - 音声拡張子 `wav/mp3/ogg` -> `/usr/share/APPLaunch/share/audio/<file>`
 - フォント拡張子 `ttf/otf` -> `/usr/share/APPLaunch/share/font/<file>`
+
+ページ UI ロック（スクリーントークン）のパスは `cp0_file_path()` のキーではありません。APPLaunch 自身の `projects/APPLaunch/main/ui/launcher_ui_lock.{hpp,cpp}` が `launcher_ui_lock::default_lock_path()` で解決します（ベース名 `M5CardputerZero-APPLaunch_fcntl.lock`；`$XDG_RUNTIME_DIR/<name>` → `/run/user/<euid>/<name>` → 旧 `/tmp/<name>`（一度だけ `[UI_LOCK]` 警告））。デバイスサービスの既定パスは `/run/user/1000/M5CardputerZero-APPLaunch_fcntl.lock`、パスはユーザーごとに分かれるため別ユーザーの書き込み側は `--lock /run/user/<uid>/<name>` を渡します。`cp0_lvgl` は UI ロックを実装しません。外部プログラム/スクリプトは `ui_lock.py`（チェックアウトでは `scripts/ui_lock.py`、デバイスの APPLaunch `.deb` では `/usr/share/APPLaunch/bin/ui_lock.py` に 0755、例: `python3 /usr/share/APPLaunch/bin/ui_lock.py ...`；`path`/`status`/`hold`/`run`）を使ってください。これは `O_CLOEXEC` でロックを保持し（バックグラウンド子プロセスが継承しない）、取得後に `fstat`/`stat` の inode を検証してパスが置換されていれば再オープン・再試行し（最大 16 回）、`run` では親プロセスがトークンを保持したまま子コマンドを実行し、SIGINT/SIGTERM/SIGHUP/SIGQUIT を子プロセスグループへ転送して最大 5 秒の猶予後に強制終了、子終了後にのみ解放して子ステータスまたは `128+signal` を返します。生の `exec 9>>...; flock 9` も可能ですが、`9>&-` と `flock` 後の inode 検証・再オープンが必要です。runner が busy を観測した場合、トークン解放は C2 のブロッキング `flock` 待機スレッドと `cp0_lvgl_wake()` により APPLaunch を自動復帰させます。APPLaunch の idle/深睡中に取られた保持や、ゲート確認の合間に開始・終了する保持は観測されないため、解放しても自動 wake しません。キー入力または `cp0_lvgl_wake()` が必要です。`status` は APPLaunch が毎フレーム一瞬トークンを持つため APPLaunch 自身を保持者として返すことがあります（外部引き継ぎではない）；busy ログ/`status()` の保持者 PID は最初の busy 遷移時の値で、連鎖保持者の間は固定です；深睡/idle では unlocked です。汎用ロック診断には `CheckLock`（C8、`cp0_lock_probe`、POSIX レコードロックと `flock` を検出し 0/>0/-1）が使えますが、UI ロック所有権のプリミティブではありません。C ラッパーは `holder_pid == NULL` を許可し、ネイティブ Windows SDL2 は -1、CMake エミュレーターの Win32/Web HAL stub のみ 0 を返します。
 
 SDL2 では、`sdl_lvgl_file.cpp` が実行ファイルディレクトリ、カレントディレクトリ、`APPLaunch/share` からアセットルートを推定し、開発ホストで扱いやすいようカレントディレクトリ相対のパスへ変換します。
 
@@ -396,6 +397,6 @@ systemctl --user restart APPLaunch.service
 | SDL2 ビルドが成功する | `CONFIG_DEFAULT_FILE=linux_x86_sdl2_config_defaults.mk scons -j8 --implicit-deps-changed` |
 | デバイスクロスビルドが成功する | `CONFIG_DEFAULT_FILE=linux_x86_cross_cp0_config_defaults.mk scons -j8 --implicit-deps-changed` |
 | アイコンが正しく表示される | `set panel icon missing/unreadable` ログを確認 |
-| ページがホームへ戻れる | 組み込みページは ESC で `navigate_home()` を呼ぶ。外部ページは自分で終了するか、長押し ESC で戻る |
+| ページがホームへ戻れる | 組み込みページは ESC で `navigate_home()` を呼ぶ。外部ページは自分で終了するか、ESC の長押し（内蔵または外付け）で戻る |
 | `.desktop` が読み込まれる | ファイル名が `.desktop` で終わり、`[Desktop Entry]`、`Name`、`Exec` を含む |
 | 設定が保存される | 対応キーが `/var/lib/applaunch/settings` に書き込まれているか確認 |

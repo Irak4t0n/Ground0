@@ -6,11 +6,13 @@
 
 #include "hal_lvgl_bsp.h"
 #include "commount.h"
+#include "cp0_device_config_file.hpp"
 #include "cp0_lvgl_app.h"
 #include "cp0_network_api_contract.hpp"
 #include "cp0_integer_codec.hpp"
 #include "cp0_sync_signal.hpp"
 #include "cp0/cp0_audio_mixer_control.hpp"
+#include "cp0/cp0_keyboard_hotplug_policy.h"
 #include "lvgl/lvgl.h"
 #include <algorithm>
 #include <atomic>
@@ -141,6 +143,49 @@ static int config_get_int(const char *key, int default_val)
     return val;
 }
 
+#if !defined(HAL_PLATFORM_SDL)
+static int external_keyboard_file_enabled_cached()
+{
+    static std::mutex cache_mutex;
+    static std::chrono::steady_clock::time_point checked_at{};
+    static bool checked = false;
+    static int cached = 0;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (!checked || now - checked_at >= std::chrono::seconds(1)) {
+        const int value = cp0_device_config_file_get_int(CP0_EXTERNAL_KEYBOARD_CONFIG_KEY,
+                                                         CP0_EXTERNAL_KEYBOARD_DEFAULT_ENABLED);
+        cached = cp0_keyboard_external_config_enabled_int(value);
+        checked_at = now;
+        checked = true;
+    }
+    return cached;
+}
+#endif
+
+extern "C" int cp0_external_keyboard_config_enabled(void)
+{
+    try {
+        if (!cp0_signal_config_api.empty()) {
+            std::string value = std::to_string(CP0_EXTERNAL_KEYBOARD_DEFAULT_ENABLED);
+            cp0::signal::invoke_noexcept([&] {
+                cp0_signal_config_api({"GetStr", CP0_EXTERNAL_KEYBOARD_CONFIG_KEY, value},
+                                      [&](int code, std::string data) {
+                                          if (code == 0) value = std::move(data);
+                                      });
+            });
+            return cp0_keyboard_external_config_enabled_text(value.c_str());
+        }
+#if !defined(HAL_PLATFORM_SDL)
+        return external_keyboard_file_enabled_cached();
+#else
+        return cp0_keyboard_external_config_enabled_int(CP0_EXTERNAL_KEYBOARD_DEFAULT_ENABLED);
+#endif
+    } catch (...) {
+        return cp0_keyboard_external_config_enabled_int(CP0_EXTERNAL_KEYBOARD_DEFAULT_ENABLED);
+    }
+}
+
 // PipeWire starts alongside the launcher, so at boot the speaker sink may not
 // exist yet or may still sit behind the "auto_null" placeholder, whose volume
 // is thrown away when the hardware sink is created. Once the sink appears,
@@ -193,12 +238,17 @@ struct SavedVolumeRestore
 
     void start(int volume)
     {
+#if defined(__EMSCRIPTEN__)
+        (void)volume;
+        return;
+#else
         join();
         {
             std::lock_guard<std::mutex> lock(mutex);
             stop = false;
         }
         worker = std::thread([this, volume] { run(volume); });
+#endif
     }
 
     bool wait_for_next_pass()
@@ -276,13 +326,18 @@ extern "C" void cp0_saved_volume_restore_stop(void) noexcept
     }
 }
 
-static void saved_gpio_write(const char *name)
+// The ExtPort 5V rails are deliberately not persisted: every launcher start
+// begins with all outputs off, so an output enabled in a previous session
+// cannot stay powered or be restored from a stale config key.  EXT5V/GROVE5V
+// stay as-is for backward compatibility (and map to CardputerQ's first two
+// rails); the two CardputerQ-only rails are no-ops on legacy boards.
+static void reset_extport_outputs()
 {
-    const int value = config_get_int(name, -1);
-    if (value != 0 && value != 1)
-        return;
     cp0::signal::invoke_noexcept([&] {
-        cp0_signal_settings_api({"GpioSet", name, std::to_string(value)}, nullptr);
+        cp0_signal_settings_api({"GpioSet", "EXT5V", "0"}, nullptr);
+        cp0_signal_settings_api({"GpioSet", "GROVE5V", "0"}, nullptr);
+        cp0_signal_settings_api({"GpioSet", "GROVE5V_IIC", "0"}, nullptr);
+        cp0_signal_settings_api({"GpioSet", "QWIIC_OUT", "0"}, nullptr);
     });
 }
 
@@ -296,6 +351,5 @@ extern "C" void init_lvgl_saved_settings()
     if (saved_vol >= 0)
         saved_volume_restore(saved_vol);
 
-    saved_gpio_write("extport_usb");
-    saved_gpio_write("extport_5vout");
+    reset_extport_outputs();
 }

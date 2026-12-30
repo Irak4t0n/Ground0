@@ -8,6 +8,7 @@ project(LaunchWizard VERSION 1.0.0 LANGUAGES CXX)
 include(CTest)
 include(CMakePackageConfigHelpers)
 include(GNUInstallDirs)
+find_package(Threads REQUIRED)
 
 option(LAUNCH_WIZARD_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
@@ -15,11 +16,16 @@ add_library(launch_wizard_core
     main/ui/account_migration.cpp
     main/ui/apply_checkpoint.cpp
     main/ui/command_runner.cpp
+    main/ui/first_boot_desktop.cpp
+    main/ui/first_boot_entry.cpp
     main/ui/first_boot_policy.cpp
     main/ui/manual_datetime_validation.cpp
     main/ui/service_handoff.cpp
     main/ui/timezone_setup.cpp
     main/ui/wizard_model.cpp
+    main/ui/wizard_platform.cpp
+    ../../ext_components/cp0_lvgl/src/cp0_cpos_kv.cpp
+    ../../SDK/components/anyany/src/any.cpp
 )
 add_library(LaunchWizard::core ALIAS launch_wizard_core)
 set_target_properties(launch_wizard_core PROPERTIES EXPORT_NAME core)
@@ -29,8 +35,12 @@ target_include_directories(launch_wizard_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/main/ui>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../ext_components/cp0_lvgl/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../SDK/components/anyany/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../SDK/components/utilities/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../SDK/github_source/eventpp/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+target_link_libraries(launch_wizard_core PUBLIC Threads::Threads)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(launch_wizard_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -66,7 +76,6 @@ if(BUILD_TESTING)
         target_link_libraries(launch_wizard_timezone_tests PRIVATE LaunchWizard::core)
         add_test(NAME launch_wizard.timezone COMMAND launch_wizard_timezone_tests)
 
-        find_package(Threads REQUIRED)
         add_executable(launch_wizard_key_sound_tests
             tests/test_key_sound.cpp
             main/ui/wizard_key_sound.cpp
@@ -100,6 +109,10 @@ if(BUILD_TESTING)
         target_link_libraries(launch_wizard_apply_pipeline_tests PRIVATE LaunchWizard::core)
         target_compile_definitions(launch_wizard_apply_pipeline_tests PRIVATE LAUNCH_WIZARD_DRY_RUN=1)
         add_test(NAME launch_wizard.apply_pipeline COMMAND launch_wizard_apply_pipeline_tests)
+        # These regression tests pin the CardputerZero path even when the host
+        # carrying the test build has a CardputerQ product marker.
+        set_tests_properties(launch_wizard.apply_pipeline PROPERTIES
+            ENVIRONMENT "LAUNCH_WIZARD_PLATFORM=cardputerzero")
 
         # The skip path (Imager-provisioned device) must expand and reboot; the
         # next boot must hand off without expanding again.
@@ -110,6 +123,36 @@ if(BUILD_TESTING)
         target_link_libraries(launch_wizard_skipped_boot_tests PRIVATE LaunchWizard::core)
         target_compile_definitions(launch_wizard_skipped_boot_tests PRIVATE LAUNCH_WIZARD_DRY_RUN=1)
         add_test(NAME launch_wizard.skipped_boot COMMAND launch_wizard_skipped_boot_tests)
+        set_tests_properties(launch_wizard.skipped_boot PROPERTIES
+            ENVIRONMENT "LAUNCH_WIZARD_PLATFORM=cardputerzero")
+
+        # Desktop first-boot finalization: LightDM/userconfig/piwiz/99 cleanup,
+        # last-sorted autologin config, lite fallback, verification and retry.
+        add_executable(launch_wizard_desktop_tests
+            tests/test_first_boot_desktop.cpp
+        )
+        target_link_libraries(launch_wizard_desktop_tests PRIVATE LaunchWizard::core)
+        add_test(NAME launch_wizard.first_boot_desktop COMMAND launch_wizard_desktop_tests)
+
+        # Entry/main flow: skip failures never fall back to the full OOBE,
+        # APPLaunch-active retries exit without drawing the wizard, and the
+        # bounded retry plus actual main() exit behaviour stay covered.
+        add_executable(launch_wizard_entry_tests
+            tests/test_first_boot_entry.cpp
+        )
+        target_link_libraries(launch_wizard_entry_tests PRIVATE
+            LaunchWizard::core Threads::Threads)
+        add_test(NAME launch_wizard.first_boot_entry COMMAND launch_wizard_entry_tests)
+
+        # CardputerQ first boot: platform defaults, fixed arduino account,
+        # systemd SSH, skips Zero desktop/expansion work, and the Q handoff.
+        add_executable(launch_wizard_cardputerq_first_boot_tests
+            tests/test_cardputerq_first_boot.cpp
+            main/ui/wizard_service.cpp
+        )
+        target_link_libraries(launch_wizard_cardputerq_first_boot_tests PRIVATE LaunchWizard::core)
+        target_compile_definitions(launch_wizard_cardputerq_first_boot_tests PRIVATE LAUNCH_WIZARD_DRY_RUN=1)
+        add_test(NAME launch_wizard.cardputerq_first_boot COMMAND launch_wizard_cardputerq_first_boot_tests)
     endif()
 endif()
 

@@ -6,9 +6,13 @@
 
 #include "cp0_settings_policy.hpp"
 
+#include "../include/cp0_cpos_defaults.h"
+#include "cp0_cpos_config.hpp"
+
 #include <charconv>
 #include <cctype>
 #include <limits>
+#include <utility>
 
 namespace cp0::settings {
 
@@ -128,12 +132,42 @@ std::string gpiochip_path_from_debug_line(std::string_view line,
     return "/dev/" + std::string(chip);
 }
 
+const std::vector<std::string> &backlight_device_dirs()
+{
+    static const std::vector<std::string> dirs =
+        cp0::cpos::split_lines(CP0_CPOS_DEFAULT_BACKLIGHT_DEVICES);
+    return dirs;
+}
+
+std::string select_backlight_device_dir(
+    const std::vector<std::string> &candidates,
+    const std::function<bool(const std::string &)> &exists)
+{
+    if (!exists) return {};
+    for (const std::string &dir : candidates) {
+        if (!dir.empty() && exists(dir)) return dir;
+    }
+    return {};
+}
+
+std::string select_backlight_device_dir(
+    const std::function<bool(const std::string &)> &exists)
+{
+    return select_backlight_device_dir(backlight_device_dirs(), exists);
+}
+
 PowerOutput power_output_from_name(const std::string &name)
 {
-    if (name == "GROVE5V" || name == "extport_usb")
+    if (name == "GROVE5V" || name == "extport_usb" || name == "grove_5v_out_uart" ||
+        name == "GROVE5V_UART" || name == "grove5v_uart")
         return PowerOutput::Grove5V;
-    if (name == "EXT5V" || name == "extport_5vout")
+    if (name == "EXT5V" || name == "extport_5vout" || name == "ext_5v_out" ||
+        name == "EXT_5V_OUT")
         return PowerOutput::Ext5V;
+    if (name == "GROVE5V_IIC" || name == "grove_5v_out_iic" || name == "GROVE_5V_OUT_IIC")
+        return PowerOutput::Grove5VIic;
+    if (name == "QWIIC_OUT" || name == "qwiic_out" || name == "QWIIC")
+        return PowerOutput::QwiicOut;
     if (name == "BACKLIGHT")
         return PowerOutput::Backlight;
     return PowerOutput::Unknown;

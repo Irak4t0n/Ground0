@@ -53,6 +53,12 @@ enum class UpdateAction
     UpdateLauncher,
 };
 
+enum class UpdateEntryAccess
+{
+    Available,
+    WholeImageUpgradeOnly,
+};
+
 enum class UpdatePhase
 {
     Idle,
@@ -88,6 +94,22 @@ std::string update_phase_label(UpdateAction action,
 std::string backend_error_label(int result_code, const std::string &payload = {});
 std::string password_unsupported_label();
 
+/**
+ * CardputerQ Phase 1 update lock.
+ *
+ * The shared package ships the in-app updater for CardputerZero.  On
+ * CardputerQ the image owns a whole-image upgrade path, so the Software page
+ * is read-only and no updater unit may be triggered from it.  The platform
+ * probe is passed in so this stays pure logic and unit-testable.
+ */
+UpdateEntryAccess update_entry_access(bool cardputerq);
+bool update_entry_allows_check(UpdateEntryAccess access);
+bool update_entry_allows_launcher_update(UpdateEntryAccess access);
+bool update_entry_allows_app_update(UpdateEntryAccess access);
+const char *update_entry_status(UpdateEntryAccess access);
+const char *update_entry_hint(UpdateEntryAccess access);
+const char *update_entry_body(UpdateEntryAccess access);
+
 } // namespace settings_system
 
 namespace system_page {
@@ -97,6 +119,7 @@ using AccountInfo = settings_system::AccountInfo;
 using UpdateStatusInfo = settings_system::UpdateStatusInfo;
 using UpdateAction = settings_system::UpdateAction;
 using UpdatePhase = settings_system::UpdatePhase;
+using UpdateEntryAccess = settings_system::UpdateEntryAccess;
 
 template <typename Value>
 bool commit_if_success(bool success, Value candidate, Value &current)
@@ -180,6 +203,41 @@ inline std::string backend_error_label(int result_code, const std::string &paylo
 inline std::string password_unsupported_label()
 {
     return settings_system::password_unsupported_label();
+}
+
+inline UpdateEntryAccess update_entry_access(bool cardputerq)
+{
+    return settings_system::update_entry_access(cardputerq);
+}
+
+inline bool update_entry_allows_check(UpdateEntryAccess access)
+{
+    return settings_system::update_entry_allows_check(access);
+}
+
+inline bool update_entry_allows_launcher_update(UpdateEntryAccess access)
+{
+    return settings_system::update_entry_allows_launcher_update(access);
+}
+
+inline bool update_entry_allows_app_update(UpdateEntryAccess access)
+{
+    return settings_system::update_entry_allows_app_update(access);
+}
+
+inline const char *update_entry_status(UpdateEntryAccess access)
+{
+    return settings_system::update_entry_status(access);
+}
+
+inline const char *update_entry_hint(UpdateEntryAccess access)
+{
+    return settings_system::update_entry_hint(access);
+}
+
+inline const char *update_entry_body(UpdateEntryAccess access)
+{
+    return settings_system::update_entry_body(access);
 }
 
 inline bool extport_toggle_value(bool previous, bool desired, bool gpio_succeeded)

@@ -4,23 +4,34 @@
  * SPDX-License-Identifier: MIT
  */
 
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../../SDK/components/utilities/include/doctest.h"
+
 #include "cp0_sudo_prompt_key_policy.hpp"
 
-#include <cassert>
+TEST_CASE("sudo prompt password text policy")
+{
+    CHECK(cp0_sudo::password_text_appendable(KEY_A, "a"));
+    CHECK(cp0_sudo::password_text_appendable(KEY_SPACE, " "));
+    CHECK(!cp0_sudo::password_text_appendable(KEY_A, ""));
+    CHECK(!cp0_sudo::password_text_appendable(KEY_A, nullptr));
+    CHECK(!cp0_sudo::password_text_appendable(KEY_A, "\x01"));
+    CHECK(!cp0_sudo::password_text_appendable(KEY_A, "\x7f"));
+    CHECK(!cp0_sudo::password_text_appendable(KEY_DELETE, "\x7f"));
+}
 
-int main()
+TEST_CASE("sudo prompt confirm key gate")
 {
     cp0_sudo::PromptConfirmKeyGate gate;
 
     // The release belonging to the key press that opened the prompt must not submit it.
-    assert(!gate.release());
+    CHECK(!gate.release());
 
     gate.press();
-    assert(gate.release());
-    assert(!gate.release());
+    CHECK(gate.release());
+    CHECK(!gate.release());
 
     gate.press();
     gate.reset();
-    assert(!gate.release());
-    return 0;
+    CHECK(!gate.release());
 }
