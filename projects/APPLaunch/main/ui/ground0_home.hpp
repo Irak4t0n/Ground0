@@ -129,6 +129,8 @@ private:
     void set_icon(lv_obj_t *image, const std::string &path, uint32_t size);
     std::size_t page_size() const;
 
+    void cover_stock_home();
+    void uncover_stock_home();
     static void on_root_deleted(lv_event_t *event) noexcept;
     static void on_status_timer(lv_timer_t *timer) noexcept;
     static void on_radio_timer(lv_timer_t *timer) noexcept;
@@ -153,6 +155,7 @@ private:
 
     lv_obj_t *parent_ = nullptr;
     lv_obj_t *root_ = nullptr;
+    std::vector<lv_obj_t *> covered_;   // stock widgets hidden while Ground0 covers them
     lv_obj_t *clock_ = nullptr;
     lv_obj_t *battery_ = nullptr;
     lv_obj_t *strip_left_ = nullptr;
