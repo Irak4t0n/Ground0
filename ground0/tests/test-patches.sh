@@ -19,6 +19,12 @@ for call in "lv_anim_delete(object, nullptr)" "lv_obj_remove_event_cb_with_user_
         between "$ROLLER" "~LvSettingRoller() override" "void AnimateNextIn" "$call"
 done
 
+LOADING="$ROOT/projects/APPLaunch/main/ui/ui_loading.cpp"
+check "Loading overlay: its spinner stops turning when the overlay is hidden" \
+    between "$LOADING" "^void hide()" "^}" "spinner_rest();"
+check "Loading overlay: and turns again when it is shown" \
+    between "$LOADING" "^void show(" "^}" "spinner_spin();"
+
 SOUND="$ROOT/ext_components/cp0_lvgl/src/cp0/cp0_audio_system_sound_player.cpp"
 last_member() { [ "$(sed -n '/std::thread worker_;/,/^};/p' "$SOUND" | grep -c ';')" = 2 ]; }
 check "system sounds: the worker thread is the last member, so it starts after the others exist" last_member

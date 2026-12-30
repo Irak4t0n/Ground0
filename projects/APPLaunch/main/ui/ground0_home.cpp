@@ -420,6 +420,7 @@ Ground0Home::Ground0Home(lv_obj_t *parent, IconLookup lookup)
     root_ = box(parent_, 0, 0, kScreenW, kScreenH, ground0::theme().desk);
     if (!root_) return;
     lv_obj_add_event_cb(root_, on_root_deleted, LV_EVENT_DELETE, this);
+    cover_stock_home();
     status_timer_ = lv_timer_create(on_status_timer, 15000, this);
     repair_timer_ = lv_timer_create(on_repair_timer, 2000, this);
     rebuild_tabs(saved_tab_);
@@ -477,7 +478,33 @@ Ground0Home::~Ground0Home()
         lv_obj_remove_event_cb_with_user_data(root_, on_root_deleted, this);
         lv_obj_delete(root_);
         root_ = nullptr;
+        uncover_stock_home();
     }
+}
+
+// The stock home screen is still there underneath, and nothing of it can be seen:
+// Ground0 covers the whole screen. It went on working all the same. Its battery
+// icon ran its charging animation whenever the device was plugged in, and each of
+// its thirty steps a second had that corner of the screen drawn again. Hidden, the
+// stock widgets cost nothing; they come back if Ground0's own screen ever goes.
+void Ground0Home::cover_stock_home()
+{
+    if (!parent_ || !root_) return;
+    const uint32_t count = lv_obj_get_child_count(parent_);
+    for (uint32_t i = 0; i < count; ++i) {
+        lv_obj_t *child = lv_obj_get_child(parent_, static_cast<int32_t>(i));
+        if (!child || child == root_ || lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN)) continue;
+        lv_obj_add_flag(child, LV_OBJ_FLAG_HIDDEN);
+        if (std::find(covered_.begin(), covered_.end(), child) == covered_.end()) covered_.push_back(child);
+    }
+}
+
+void Ground0Home::uncover_stock_home()
+{
+    if (!lv_is_initialized()) covered_.clear();
+    for (lv_obj_t *child : covered_)
+        if (lv_obj_is_valid(child)) lv_obj_remove_flag(child, LV_OBJ_FLAG_HIDDEN);
+    covered_.clear();
 }
 
 void Ground0Home::on_root_deleted(lv_event_t *event) noexcept
@@ -485,6 +512,7 @@ void Ground0Home::on_root_deleted(lv_event_t *event) noexcept
     auto *self = static_cast<Ground0Home *>(lv_event_get_user_data(event));
     if (!self || lv_event_get_target(event) != lv_event_get_current_target(event)) return;
     self->root_ = nullptr;
+    self->uncover_stock_home();
     self->clock_ = self->battery_ = self->strip_left_ = self->strip_right_ = nullptr;
     self->foot_label_ = nullptr;
     self->chip_label_ = nullptr;
@@ -573,6 +601,7 @@ void Ground0Home::release_icons()
 
 void Ground0Home::set_items(std::vector<Ground0Item> items, std::size_t selected)
 {
+    cover_stock_home();
     items_ = std::move(items);
     items_.erase(std::remove_if(items_.begin(), items_.end(), [](const Ground0Item &item) { return item.command >= 0; }),
                  items_.end());

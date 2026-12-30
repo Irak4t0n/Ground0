@@ -83,6 +83,21 @@ static void loading_child_deleted_cb(lv_event_t *event) noexcept
     }
 }
 
+
+/* Ground0: the overlay is made once and then only hidden, and a spinner goes on
+ * turning while it is hidden: two animations at 30 steps a second for as long as
+ * the launcher runs, which kept the main loop from ever resting. It turns only
+ * while it can be seen. */
+static void spinner_rest(void)
+{
+    if (s_loading_spinner != NULL) lv_anim_delete(s_loading_spinner, NULL);
+}
+
+static void spinner_spin(void)
+{
+    if (s_loading_spinner != NULL) lv_spinner_set_anim_params(s_loading_spinner, 1000, 60);
+}
+
 static void ensure_loading_created(void) noexcept
 {
     try {
@@ -154,6 +169,7 @@ static void ensure_loading_created(void) noexcept
     lv_label_set_text(s_loading_label, "");
 
     lv_obj_add_flag(s_loading_obj, LV_OBJ_FLAG_HIDDEN);
+    spinner_rest();
     s_loading_state.mark_created();
     } catch (...) {
         if (s_loading_obj != NULL)
@@ -179,6 +195,7 @@ void show(const char *label)
     /* Make sure the overlay stays on top of any other lv_layer_top
      * children (e.g. the ui_global_hint toast). */
     lv_obj_move_foreground(s_loading_obj);
+    if (lv_obj_has_flag(s_loading_obj, LV_OBJ_FLAG_HIDDEN)) spinner_spin();
     lv_obj_clear_flag(s_loading_obj, LV_OBJ_FLAG_HIDDEN);
     } catch (...) {
         if (s_loading_obj != NULL)
@@ -192,6 +209,7 @@ void hide()
     s_loading_state.hide();
     if (s_loading_obj == NULL) return;
     lv_obj_add_flag(s_loading_obj, LV_OBJ_FLAG_HIDDEN);
+    spinner_rest();
 }
 
 void shutdown()
