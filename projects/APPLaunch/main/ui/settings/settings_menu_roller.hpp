@@ -61,6 +61,17 @@ public:
     {
         cancel_async_tasks();
         roller2_.reset();
+        // Ground0: the rows stay on the screen after this roller is gone (their page is
+        // deleted a moment later) and they still called back into it. Leaving Settings
+        // while the list was still scrolling read this roller after it was freed, which
+        // could take the home screen down. From here on nothing reaches it: no
+        // animation, no scroll callback, no key.
+        for (lv_obj_t *object : {ComponensObj, selection_bg_})
+            if (object && lv_obj_is_valid(object)) lv_anim_delete(object, nullptr);
+        if (ComponensObj && lv_obj_is_valid(ComponensObj)) {
+            lv_obj_remove_event_cb_with_user_data(ComponensObj, scroll_event_cb, this);
+            lv_group_remove_obj(ComponensObj);
+        }
     }
 
     void AnimateNextIn(std::function<void()> animate_over_func) override
