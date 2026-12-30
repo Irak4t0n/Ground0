@@ -31,9 +31,10 @@ the cap goes on or off.
 | `…/mm-run` | picks the mode, sets the channel up once, restarts the daemon when the cap goes on or off |
 | `…/mesh_relay.py`, `mqtt_relay.py`, `setup_mm_channel.py` | his helpers from `monster_mesh_pi/tools`; the last carries `setup_mm_channel-keep-name.patch` (the node keeps its name unless `MM_SET_OWNER=1`) |
 | `…/mesh_relay_tcp.py` | from 1999 Online: runs those helpers against MeshZero over TCP |
+| `…/mm-lean.py` | starts `mqtt_relay.py` unchanged, without the whole Meshtastic client it would otherwise load (13 MB on a Cardputer Zero) |
 | `…/mm-node-mqtt.py` | points the node's own MQTT link at the doorway and records the node id |
 | `…/mm-mqtt-tls.py` | MeshZero's radio service cannot do TLS and the broker needs it: listens on `127.0.0.1:1883` only and carries the node's connection to the broker inside TLS |
-| `/usr/lib/systemd/user/ground0-monstermesh.service`, `ground0-mm-mqtt-tls.service` | run the two as your own user |
+| `/usr/lib/systemd/user/ground0-monstermesh.service`, `ground0-mm-mqtt-tls.service` | run the two as your own user; the doorway runs only while the radio is in use (`mm-run` starts and stops it) |
 | `/usr/share/ground0/mpv-meshamp.conf` | about 8 s of buffer for the player MeshAmp starts, and rejoin on a dropped stream; included from `/etc/mpv/mpv.conf`, other uses of mpv are untouched |
 
 State (channel set up, node id, saves) is kept in `~/.local/state/monstermesh`.

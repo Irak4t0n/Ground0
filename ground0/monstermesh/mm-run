@@ -57,10 +57,15 @@ if [ "$M0" = lora ]; then
         esac
     fi
     RELAY=$BIN/mesh_relay_tcp.py
+    # The node's own MQTT link goes through the TLS doorway: only now is it needed.
+    systemctl --user start ground0-mm-mqtt-tls.service 2>/dev/null
 else
+    systemctl --user stop ground0-mm-mqtt-tls.service 2>/dev/null
     echo "no radio available: using the MonsterMesh MQTT broker"
     [ -s "$STATE/node-id" ] && MM_NODE_ID=$(cat "$STATE/node-id") && export MM_NODE_ID
-    RELAY=$BIN/mqtt_relay.py
+    # mm-lean.py runs mqtt_relay.py unchanged, without the 13 MB of Meshtastic
+    # client it never uses.
+    RELAY=$BIN/mm-lean.py
 fi
 
 "$BIN/mmd" --relay "$RELAY" /dev/null "$STATE/saves" &

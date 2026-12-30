@@ -6,12 +6,17 @@ The radio service on the Cardputer cannot speak TLS and the broker only accepts
 TLS. This listens on 127.0.0.1:1883 (this device only) and carries each
 connection to the broker inside TLS. It adds nothing and reads nothing.
 """
-import asyncio, os, ssl, sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import mqtt_relay
+import asyncio, os, ssl, subprocess, sys
 
-CFG = mqtt_relay.load_config()
-HOST, PORT = CFG["host"], int(CFG["port"])
+# Where the broker is comes from mqtt_relay.py's own configuration. It is asked for
+# in a process that ends, not loaded into this one: with it came the MQTT, crypto
+# and Meshtastic libraries, 30 MB that this doorway then carried for good.
+HERE = os.path.dirname(os.path.abspath(__file__))
+ANSWER = subprocess.run([sys.executable, os.path.join(HERE, "mm-lean.py"), "broker"],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120).stdout.split()
+if len(ANSWER) < 2:
+    sys.exit("[mqtt-tls] could not read the broker's address from mqtt_relay.py")
+HOST, PORT = ANSWER[-2], int(ANSWER[-1])
 # The broker has to prove it is the broker. This used to carry on unverified when its
 # certificate did not check out, which is exactly what a stand-in on the same Wi-Fi
 # would present, and the node's MQTT login goes through here. MM_MQTT_INSECURE=1 is

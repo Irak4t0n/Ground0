@@ -245,6 +245,7 @@ private:
     lv_obj_t *ask_value_ = nullptr;
     std::string update_last_;      // the last line seen in the update log
     int update_ticks_ = 0;
+    int update_gone_ticks_ = 0;     // timer turns in a row in which the updater was not running
     std::vector<std::string> favorites_;   // app names
     std::vector<std::string> recents_;     // app names, newest first
     std::string query_;

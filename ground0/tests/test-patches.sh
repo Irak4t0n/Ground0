@@ -35,6 +35,10 @@ check "system sounds: the worker thread is the last member, so it starts after t
 
 check "lv_async_call takes the LVGL lock (Ground0's own lv_async.c is built)" \
     grep -q "lv_lock" "$ROOT/projects/APPLaunch/main/lvgl/lv_async.c"
+check "out of memory: the home screen is the last of the user's programs to be stopped" \
+    grep -qx "OOMScoreAdjust=100" "$ROOT/ground0/packaging/files/10-ground0.conf"
+check "updates: an updater that is no longer running is noticed, not waited for" \
+    grep -q "updater_gone(cache_path(\"update.pid\"))" "$ROOT/projects/APPLaunch/main/ui/ground0_home.cpp"
 
 [ "$fails" = 0 ] || { echo "patches: $fails of $checks checks FAILED"; exit 1; }
 echo "patches: $checks checks passed"

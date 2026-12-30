@@ -56,5 +56,68 @@ import re, sys
 text = open(sys.argv[1]).read()
 sys.exit(0 if text.count("CERT_NONE") == 1 and 'MM_MQTT_INSECURE") == "1"' in text.split("CERT_NONE")[0][-200:] else 1)
 PY
+
+# Memory: the doorway runs only while the radio needs it, and the MQTT relay is
+# started through mm-lean.py. mm-run is run here with stand-ins for everything.
+F="$T/fake"; mkdir -p "$F/bin" "$F/mm" "$F/state"
+cat > "$F/bin/systemctl" <<SH
+#!/bin/sh
+echo "\$*" >> "$F/systemctl.log"
+case "\$*" in *is-active*) [ -e "$F/radio-on" ];; esac
+SH
+printf '#!/bin/sh\n[ -e "%s/radio-on" ]\n' "$F" > "$F/bin/meshzerod"
+printf '#!/bin/sh\necho "$*" > "%s/mmd.args"\nsleep 1\n' "$F" > "$F/mm/mmd"
+printf '#!/bin/sh\nexit 0\n' > "$F/bin/sleep"          # the waits in mm-run are not what is tested
+chmod +x "$F/bin/systemctl" "$F/bin/meshzerod" "$F/bin/sleep" "$F/mm/mmd"
+mmrun() { : > "$F/systemctl.log"; PATH="$F/bin:$PATH" MM_BIN="$F/mm" MM_STATE="$F/state" HOME="$F" timeout 20 sh "$MM/mm-run" >"$F/run.log" 2>&1; }
+mmrun
+check "without a radio the TLS doorway is stopped" "$(grep -c -- '--user stop ground0-mm-mqtt-tls.service' "$F/systemctl.log")" 1
+check "and never started" "$(grep -c -- '--user start ground0-mm-mqtt-tls.service' "$F/systemctl.log")" 0
+check "and the relay is started the lean way" "$(grep -c -- "--relay $F/mm/mm-lean.py " "$F/mmd.args")" 1
+: > "$F/radio-on"; touch "$F/state/channel-ok" "$F/state/node-mqtt-ok"
+mmrun
+check "with the radio on the doorway is started" "$(grep -c -- '--user start ground0-mm-mqtt-tls.service' "$F/systemctl.log")" 1
+check "and the radio's own relay is used" "$(grep -c -- "--relay $F/mm/mesh_relay_tcp.py " "$F/mmd.args")" 1
+check "out of memory, the mesh helpers are stopped before the home screen" "$(cat "$MM"/ground0-monstermesh.service "$MM"/ground0-mm-mqtt-tls.service | grep -cx "OOMScoreAdjust=500")" 2
+check "the unit no longer starts the doorway by itself" "$(grep -c 'mm-mqtt-tls' "$MM/ground0-monstermesh.service")" 0
+if python3 -c "import paho.mqtt.client, meshtastic" 2>/dev/null; then
+    L="$T/lean"; mkdir -p "$L"; cp "$MM/mm-lean.py" "$R" "$L/"
+    check "mm-lean.py reads the broker's address from the relay's own settings" "$(cd "$L" && MM_MQTT_HOST=broker.example MM_MQTT_PORT=1234 python3 mm-lean.py broker 2>/dev/null | tr '\n' ' ')" "broker.example 1234 "
+    check "without loading the Meshtastic client" "$(cd "$L" && python3 -c "
+import runpy, sys
+sys.argv = ['mm-lean.py', 'broker']
+runpy.run_path('mm-lean.py', run_name='__main__')
+print('lean' if getattr(sys.modules.get('meshtastic'), '__file__', None) is None and 'meshtastic.protobuf.mesh_pb2' in sys.modules else 'client')" 2>/dev/null | tail -1)" lean
+else
+    echo "monstermesh: note: paho-mqtt or meshtastic not installed here, mm-lean.py not run"
+fi
+
+# A broker that is away: the next try waits, in an empty process, and the daemon's
+# frames are dropped whole meanwhile. A stand-in relay gives up the first time.
+B="$T/backoff"; mkdir -p "$B"; cp "$MM/mm-lean.py" "$B/"
+cat > "$B/mqtt_relay.py" <<'PY'
+import os, sys
+open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs"), "a").write(
+    "%d %s %s %d\n" % (os.getpid(), os.environ.get("MM_RELAY_FAILS", "-"), sys.argv[1], len(sys.modules)))
+if os.environ.get("MM_RELAY_FAILS", "0") == "0":
+    raise RuntimeError("an error nobody foresaw")
+print(repr(sys.stdin.buffer.read(9)))       # what is left for the relay after the wait
+PY
+check "the waits grow from half a minute to ten minutes and no further" "$(python3 - "$B/mm-lean.py" <<'PY'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("mm_lean", sys.argv[1]); lean = importlib.util.module_from_spec(spec); spec.loader.exec_module(lean)
+r, w = os.pipe()
+os.write(w, b"\x00\x00\x00\x01\x00\x03abc" + b"\x00\x00\x00\x02\x00\x00"); whole = lean.sit_out(0.3, r)
+os.write(w, b"\x00\x00\x00\x01\x00\x09ab"); os.close(w); cut = lean.sit_out(5, r)
+print([lean.wait_for(n) for n in (0, 1, 2, 3, 4, 5, 6, 60)], whole, cut)
+PY
+)" "[0, 30, 60, 120, 240, 480, 600, 600] True False"
+( { sleep 3; printf '\000\000\000\001\000\003abc'; sleep 2; printf '\000\000\000\002\000\000'; sleep 40; printf 'for-relay'; } | timeout 90 python3 "$B/mm-lean.py" /dev/null >"$B/out" 2>"$B/err" ) &
+bpid=$!; start=$(date +%s); wait $bpid; took=$(( $(date +%s) - start ))
+check "a relay that ended badly is tried again, by the same process" "$(awk '{print $1}' "$B/runs" | sort -u | wc -l) $(awk '{printf "%s ", $2}' "$B/runs")" "1 - 1 "
+check "after a wait of half a minute" "$([ "$took" -ge 30 ] && echo waited || echo "$took s")" waited
+check "what the daemon sent meanwhile was dropped frame by frame" "$(cat "$B/out")" "b'for-relay'"
+check "and it said so in the log" "$(grep -c 'next try in 30 s' "$B/err")" 1
+
 if [ "$fails" -gt 0 ]; then echo "monstermesh: $fails of $checks checks FAILED"; exit 1; fi
 echo "monstermesh: $checks checks passed"

@@ -6,4 +6,6 @@ PartOf=ground0-monstermesh.service
 [Service]
 ExecStart=/usr/bin/python3 /usr/lib/ground0/monstermesh/mm-mqtt-tls.py
 Restart=always
+# Out of memory: this goes before the home screen and the app in front (it restarts).
+OOMScoreAdjust=500
 RestartSec=5

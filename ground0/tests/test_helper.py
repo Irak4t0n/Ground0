@@ -659,6 +659,12 @@ check("a catalog as the public registry has it", len(helper.catalog_apps({"apps"
 check("as the Store keeps it", len(helper.catalog_apps({"full": {"apps": catalog("1")}, "index": {"apps": []}})), 1)
 check("as a bare list", len(helper.catalog_apps(catalog("1") + ["junk", 5])), 1)
 check("and anything else is no catalog", [helper.catalog_apps(x) for x in (None, 5, "text", {}, {"apps": "x"}, {"full": 3})], [[]] * 6)
+sample = {"full": {"apps": [{"uuid": "u1", "title": "\u8d77\u5366 \U0001f600", "version": "1.2", "categories": ["\u5de5\u5177"],
+                             "description": "x" * 500, "i18n": {"ja": {"title": "t"}}, "download": {"package": "p1", "url": "u"}}]}}
+for label, raw in (("as UTF-8", json.dumps(sample, ensure_ascii=False).encode("utf-8")), ("with \\u escapes", json.dumps(sample).encode("ascii"))):
+    check("a catalog read in little memory, written %s, reads the same" % label, helper.catalog_apps(helper.parse_catalog(raw)),
+          [{"uuid": "u1", "title": "\u8d77\u5366 \U0001f600", "version": "1.2", "categories": ["\u5de5\u5177"], "download": {"package": "p1"}}])
+check("text that is not UTF-8 is kept as it came", helper.parse_catalog(b'[{"uuid": "u", "title": "caf\xe9"}]')[0]["title"], "caf\xe9")
 
 alpha = desktop("alpha", Name="Alpha", Exec="/usr/bin/alpha")
 os.remove(os.path.join(apps, "beta.desktop"))
@@ -1282,6 +1288,42 @@ check("so does one that is larger than a catalog can be", download(good), ["u-ol
 helper.REGISTRY_LIMIT = kept_limit
 check("nothing is left behind by a refused download", os.path.exists(helper.REGISTRY_CACHE + ".part"), False)
 os.environ["PATH"] = kept_path
+
+# A card that cannot be written (full, read-only, failing): the update ends at once
+# with an answer, never with a Python error, and the log is never what stops it.
+import builtins
+import errno
+true_open = builtins.open
+
+
+def card(error):
+    def failing(file, mode="r", *a, **kw):
+        if isinstance(file, str) and file.startswith(cache) and any(c in mode for c in "wax+"):
+            raise OSError(error, os.strerror(error))
+        return true_open(file, mode, *a, **kw)
+    return failing
+
+
+for name in ("ENOSPC", "EROFS", "EIO"):
+    builtins.open = card(getattr(errno, name))
+    try:
+        answers = (helper.main(["apply", "u-any"]), helper.log("STATUS still here"))
+    except BaseException as error:
+        answers = repr(error)
+    builtins.open = true_open
+    check("an update on a card that answers %s stops with a plain answer" % name, answers, (5, None))
+for stale in (helper.LOG, helper.PID):
+    if os.path.exists(stale):
+        os.remove(stale)
+kept_run = helper.run_updates
+kept_hand = helper.hand_over
+helper.hand_over = lambda arguments, secret=None: False
+helper.run_updates = lambda uuids, password=None, authenticated=None: 1 / 0
+check("an update that breaks in a way nobody foresaw still ends with a RESULT line",
+      (helper.main(["apply", "u-any"]), open(helper.LOG).read().splitlines()[-1][:14]), (2, "RESULT failed "))
+helper.run_updates, helper.hand_over = kept_run, kept_hand
+check("the update says which process it is, for the home screen to look after",
+      open(helper.PID).read().strip(), str(os.getpid()))
 
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))
