@@ -6,15 +6,17 @@
 
 #include "launcher_media_controls.h"
 
+#include "cp0_cpos_kv.h"
 #include "hal_lvgl_bsp.h"
 #include "model/brightness_operation.hpp"
 #include "model/launcher_media_model.hpp"
 #include "model/setup_value_policy.hpp"
+#include "sample_log.h"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,10 +25,37 @@ namespace {
 
 LauncherMediaControlsModel model;
 
-/* Volume cached at launcher startup. Every successful write (and every
- * authoritative mixer read routed through update_cached_volume()) refreshes
- * it, so shortcuts and Settings render one value instead of racing the mixer. */
-std::atomic<int> g_cached_volume{-1};
+/* The system volume lives in the process-wide cp0_lvgl KV database under
+ * launcher_media_controls::kVolumeKvKey. The launcher reads the mixer at
+ * startup and whenever it regains output; shortcuts and Settings -> Speaker
+ * render from KV. A generation guards the KV entry so an in-flight read cannot
+ * overwrite a newer value published by a shortcut or the Settings page. */
+/* Recursive: KV change listeners run synchronously inside the setter, so a
+ * listener that writes the volume back must not deadlock this guard. */
+std::recursive_mutex g_volume_cache_mutex;
+uint64_t g_volume_cache_generation = 0;
+
+void store_cached_volume(int percent)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_volume_cache_mutex);
+    ++g_volume_cache_generation;
+    cp0_cpos_kv_set_int(launcher_media_controls::kVolumeKvKey,
+                        LauncherMediaControlsModel::clamp_percent(percent));
+}
+
+uint64_t volume_cache_generation()
+{
+    std::lock_guard<std::recursive_mutex> lock(g_volume_cache_mutex);
+    return g_volume_cache_generation;
+}
+
+void publish_cached_volume(int percent, uint64_t generation)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_volume_cache_mutex);
+    if (g_volume_cache_generation != generation) return;
+    cp0_cpos_kv_set_int(launcher_media_controls::kVolumeKvKey,
+                        LauncherMediaControlsModel::clamp_percent(percent));
+}
 
 constexpr int kStartupVolumeReadAttempts = 5;
 constexpr std::chrono::milliseconds kStartupVolumeReadInterval{400};
@@ -37,7 +66,8 @@ int read_mixer_volume()
     try {
         cp0_signal_audio_api({"VolumeRead"}, [&](int code, std::string data) {
             int parsed = 0;
-            if (code == 0 && LauncherMediaControlsModel::parse_percent(data, parsed)) volume = parsed;
+            if (code == 0 && LauncherMediaControlsModel::parse_int(data, parsed) && parsed >= 0)
+                volume = parsed;
         });
     } catch (...) {
         return -1;
@@ -53,6 +83,17 @@ int read_mixer_volume()
  * happens, the last valid reading is used rather than leaving the cache empty.
  * The worker is joinable: launcher teardown joins it before the audio signal
  * is released, and the static destructor joins as a last resort. */
+#if defined(__EMSCRIPTEN__)
+class StartupVolumeCache
+{
+public:
+    void start() {}
+    void refresh() {}
+    void stop() {}
+};
+
+StartupVolumeCache g_startup_volume_cache;
+#else
 class StartupVolumeCache
 {
 public:
@@ -63,28 +104,71 @@ public:
         stop();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = false;
+            stop_            = false;
+            running_         = true;
+            refresh_pending_ = false;
+            enabled_         = true;
         }
-        worker_ = std::thread([this] {
-            try {
-                run();
-            } catch (...) {
-            }
-        });
+        spawn_worker_locked();
+    }
+
+    /* Re-read the mixer after the launcher regains output. Coalesces with an
+     * in-flight read instead of joining it, so the LVGL thread never blocks. */
+    void refresh()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_) return;
+        if (running_) {
+            refresh_pending_ = true;
+            return;
+        }
+        if (worker_.joinable()) worker_.join();
+        stop_            = false;
+        running_         = true;
+        refresh_pending_ = false;
+        spawn_worker_locked();
     }
 
     void stop()
     {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
+            stop_            = true;
+            refresh_pending_ = false;
+            enabled_         = false;
         }
         wake_.notify_all();
         if (worker_.joinable())
             worker_.join();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_         = false;
+            refresh_pending_ = false;
+        }
     }
 
 private:
+    void spawn_worker_locked()
+    {
+        try {
+            worker_ = std::thread([this] { worker_main(); });
+        } catch (...) {
+            running_         = false;
+            refresh_pending_ = false;
+        }
+    }
+
+    void worker_main()
+    {
+        try {
+            run();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_         = false;
+            refresh_pending_ = false;
+        }
+    }
+
     bool stop_requested()
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -98,44 +182,63 @@ private:
         return stop_;
     }
 
-    void publish(int volume)
+    void publish(int volume, uint64_t generation)
     {
-        g_cached_volume.store(LauncherMediaControlsModel::clamp_percent(volume));
+        publish_cached_volume(volume, generation);
     }
 
     void run()
     {
-        int previous = -1;
-        int last_valid = -1;
-        for (int attempt = 0; attempt < kStartupVolumeReadAttempts; ++attempt) {
-            if (attempt > 0 && wait_for_next_attempt())
-                return;
-            if (stop_requested())
-                return;
+        for (;;) {
+            const uint64_t generation = volume_cache_generation();
+            bool published            = false;
+            int previous              = -1;
+            int last_valid            = -1;
+            for (int attempt = 0; attempt < kStartupVolumeReadAttempts; ++attempt) {
+                if (attempt > 0 && wait_for_next_attempt()) break;
+                if (stop_requested()) break;
 
-            const int volume = read_mixer_volume();
-            if (volume < 0) {
-                previous = -1;
+                const int volume = read_mixer_volume();
+                if (volume < 0) {
+                    previous = -1;
+                    continue;
+                }
+                last_valid = volume;
+                if (volume == previous) {
+                    publish(volume, generation);
+                    published = true;
+                    break;
+                }
+                previous = volume;
+            }
+            if (!published && last_valid >= 0 && !stop_requested())
+                publish(last_valid, generation);
+
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) {
+                running_ = false;
+                return;
+            }
+            if (refresh_pending_) {
+                refresh_pending_ = false;
                 continue;
             }
-            last_valid = volume;
-            if (volume == previous) {
-                publish(volume);
-                return;
-            }
-            previous = volume;
+            running_ = false;
+            return;
         }
-        if (last_valid >= 0 && !stop_requested())
-            publish(last_valid);
     }
 
     std::mutex mutex_;
     std::condition_variable wake_;
-    bool stop_ = false;
+    bool stop_            = false;
+    bool running_         = false;
+    bool refresh_pending_ = false;
+    bool enabled_         = false;
     std::thread worker_;
 };
 
 StartupVolumeCache g_startup_volume_cache;
+#endif
 
 int read_config_int(const char *key, int fallback)
 {
@@ -168,16 +271,16 @@ bool write_config_int(const char *key, int value, int fallback)
 
 int read_volume()
 {
-    const int cached = g_cached_volume.load();
+    const int cached = launcher_media_controls::cached_volume();
     if (cached >= 0) return LauncherMediaControlsModel::clamp_percent(cached);
 
     int volume = read_mixer_volume();
     if (volume < 0)
         volume = read_config_int("volume", model.volume_or(50));
     volume = LauncherMediaControlsModel::clamp_percent(volume);
-    /* The first authoritative value becomes the cache, so a shortcut pressed
+    /* The first authoritative value becomes the KV cache, so a shortcut pressed
      * before the startup read completed cannot disagree with Settings. */
-    g_cached_volume.store(volume);
+    store_cached_volume(volume);
     return volume;
 }
 
@@ -195,8 +298,9 @@ bool read_mute()
     return muted;
 }
 
-int write_volume(int previous, int percent)
+int write_volume(int previous, int percent, bool *success = nullptr)
 {
+    if (success) *success = false;
     percent = LauncherMediaControlsModel::clamp_percent(percent);
     int written = -1;
     cp0_signal_audio_api({"VolumeWrite", std::to_string(percent)}, [&](int code, std::string data) {
@@ -209,7 +313,8 @@ int write_volume(int previous, int percent)
         return previous;
     }
     model.set_volume(written);
-    g_cached_volume.store(written);
+    store_cached_volume(written);
+    if (success) *success = true;
     return written;
 }
 
@@ -224,7 +329,7 @@ int backlight_max()
     return maximum > 0 ? maximum : 100;
 }
 
-int read_backlight_raw(int maximum)
+int read_hardware_backlight_raw()
 {
     int raw = -1;
     cp0_signal_settings_api({"BacklightRead"}, [&](int code, std::string data) {
@@ -232,6 +337,12 @@ int read_backlight_raw(int maximum)
         if (code == 0 && LauncherMediaControlsModel::parse_int(data, parsed) && parsed >= 0)
             raw = parsed;
     });
+    return raw;
+}
+
+int read_backlight_raw(int maximum)
+{
+    int raw = read_hardware_backlight_raw();
     if (raw < 0) {
         const int fallback_index = setup_values::brightness_step_index(
             model.brightness_or(setup_values::kBrightnessMaxPercent));
@@ -286,17 +397,24 @@ namespace launcher_media_controls {
 
 bool has_cached_volume()
 {
-    return g_cached_volume.load() >= 0;
+    return cached_volume() >= 0;
 }
 
 int cached_volume()
 {
-    return g_cached_volume.load();
+    const int value = cp0_cpos_kv_get_int(kVolumeKvKey, -1);
+    if (value < 0) return -1;
+    return LauncherMediaControlsModel::clamp_percent(value);
 }
 
 void start_volume_cache()
 {
     g_startup_volume_cache.start();
+}
+
+void refresh_volume_cache()
+{
+    g_startup_volume_cache.refresh();
 }
 
 void stop_volume_cache()
@@ -306,18 +424,20 @@ void stop_volume_cache()
 
 void update_cached_volume(int percent)
 {
-    g_cached_volume.store(LauncherMediaControlsModel::clamp_percent(percent));
+    store_cached_volume(percent);
 }
 
 int adjust_volume(int delta_percent)
 {
-    if (read_mute())
-        (void)toggle_mute();
     const int current = read_volume();
     const int base = setup_values::round_volume_percent(current);
     const int delta = delta_percent > 0 ? VOLUME_STEP_PERCENT
                                        : delta_percent < 0 ? -VOLUME_STEP_PERCENT : 0;
-    return write_volume(current, base + delta);
+    const bool was_muted = read_mute();
+    bool written         = false;
+    const int result     = write_volume(current, base + delta, &written);
+    if (written && was_muted) (void)toggle_mute();
+    return result;
 }
 
 int adjust_brightness(int delta_percent)
@@ -383,6 +503,37 @@ void restore_backlight(int raw)
     if (raw <= 0) return;
     std::lock_guard<std::mutex> operation_lock(brightness_control::operation_mutex());
     (void)write_backlight_raw(raw);
+}
+
+bool try_capture_backlight_raw(int *raw)
+{
+    if (raw == nullptr) return false;
+    std::lock_guard<std::mutex> operation_lock(brightness_control::operation_mutex());
+    (void)backlight_max();
+    const int value = read_hardware_backlight_raw();
+    if (value < 0) return false;
+    *raw = value;
+    return true;
+}
+
+int working_backlight_raw()
+{
+    std::lock_guard<std::mutex> operation_lock(brightness_control::operation_mutex());
+    const int maximum = backlight_max();
+    const int fallback_index = setup_values::brightness_step_index(
+        model.brightness_or(setup_values::kBrightnessMaxPercent));
+    const int fallback = setup_values::brightness_step_value(fallback_index, maximum);
+    const int saved = read_config_int(setup_values::kBrightnessConfigKey, fallback);
+    return saved > 0 ? std::min(saved, maximum) : fallback;
+}
+
+void restore_backlight_raw(int raw)
+{
+    if (raw < 0) return;
+    std::lock_guard<std::mutex> operation_lock(brightness_control::operation_mutex());
+    const int written = write_backlight_raw(raw);
+    if (written < 0)
+        SLOGW("[POWER] failed to restore raw backlight %d", raw);
 }
 
 } // namespace launcher_media_controls

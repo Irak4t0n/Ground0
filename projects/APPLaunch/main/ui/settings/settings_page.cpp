@@ -16,6 +16,8 @@
 #include "settings_brightness_page.hpp"
 #include "settings_confirmation_page.hpp"
 #include "settings_ethernet_controller.hpp"
+#include "settings_external_keyboard.hpp"
+#include "settings_lock_pin_page.hpp"
 #include "settings_menu_roller.hpp"
 #include "settings_rtc_page.hpp"
 #include "settings_screen_timeout_page.hpp"
@@ -28,6 +30,12 @@
 #include "settings_wifi_page.hpp"
 #include "settings_tree_types.hpp"
 #include "settings_extport.hpp"
+#include "launcher_platform.hpp"
+#include "sample_log.h"
+#include "../model/board_info_model.hpp"
+#include "../model/bluetooth_platform_policy.hpp"
+#include "../model/bluetooth_power_restore.hpp"
+#include "../model/bluetooth_rfkill_policy.hpp"
 #include "../model/setup_value_policy.hpp"
 
 #include <atomic>
@@ -193,6 +201,10 @@ Tree *&settings_tree_factory_context()
 
 bool query_bluetooth_status(bool &powered, bool &discoverable, std::string *alias_output = nullptr);
 
+bool bluetooth_take_power_error(std::string &title, std::string &message);
+void bluetooth_mark_power_errors_seen();
+void bluetooth_enqueue_rfkill_status_notice(int code, const std::string &data);
+
 void refresh_bluetooth_alias(const NodeIter &page_node)
 {
     bool powered = false;
@@ -221,9 +233,41 @@ static std::unique_ptr<DComponens::LvglComponensBase> bluetooth_roller_page_fact
         }
     }
 #endif
-    system("/usr/sbin/rfkill unblock bluetooth");
+    const auto platform = launcher_bluetooth_platform::resolve_current();
+    if (launcher_bluetooth_rfkill::should_auto_unblock_on_page_open(platform.mode)) {
+        // CardputerZero keeps its legacy entry behavior: request one
+        // asynchronous rfkill unblock when the Bluetooth page opens.  The
+        // request itself never broadcasts on mixed controllers and is a no-op
+        // when unblocked/hard-blocked.  CardputerQ never runs this automatic
+        // action.
+        try {
+            cp0_signal_bt_api({"BtRfkillUnblock"}, [](int code, std::string data) {
+                if (code != 0) SLOGW("[BT] page-open rfkill unblock failed: %s", data.c_str());
+            });
+        } catch (...) {
+            SLOGW("[BT] page-open rfkill unblock dispatch failed");
+        }
+    }
     refresh_bluetooth_alias(page_node);
-    return std::make_unique<LvSettingRollerPage2>(parent, page_node, std::move(on_back));
+    auto page = std::make_unique<LvSettingRollerPage2>(parent, page_node, std::move(on_back));
+    if (platform.mode != launcher_bluetooth_rfkill::PlatformMode::CardputerZero) {
+        // CardputerQ opening the Bluetooth page is read-only: it only reads the
+        // rfkill state and shows a dismissible hint when a block is present.
+        bluetooth_mark_power_errors_seen();
+        page->set_notice_poll([](std::string &title, std::string &message) {
+            return bluetooth_take_power_error(title, message);
+        });
+        if (platform.mode == launcher_bluetooth_rfkill::PlatformMode::CardputerQ) {
+            try {
+                cp0_signal_bt_api({"BtRfkillStatus"}, [](int code, std::string data) {
+                    bluetooth_enqueue_rfkill_status_notice(code, data);
+                });
+            } catch (...) {
+                SLOGW("[BT] page-open rfkill status dispatch failed");
+            }
+        }
+    }
+    return page;
 }
 
 static std::unique_ptr<DComponens::LvglComponensBase> roller_page_factory(lv_obj_t *parent, const NodeIter &page_node,
@@ -373,11 +417,18 @@ static std::unique_ptr<DComponens::LvglComponensBase> bluetooth_alias_page_facto
         [page_node](std::string value) { page_node->label = "Alias: " + std::move(value); });
 }
 
-bool bluetooth_power_state          = false;
-bool bluetooth_discoverable_state   = false;
-bool bluetooth_named_only_state     = true;
-bool bluetooth_power_pending        = false;
-bool bluetooth_discoverable_pending = false;
+bool bluetooth_power_state            = false;
+bool bluetooth_discoverable_state     = false;
+bool bluetooth_named_only_state       = true;
+bool bluetooth_power_pending          = false;
+bool bluetooth_power_pending_q_safety = false;
+bool bluetooth_discoverable_pending   = false;
+int bluetooth_power_pending_target    = -1;
+uint64_t bluetooth_power_pending_generation = 0;
+std::string bluetooth_power_error_title;
+std::string bluetooth_power_error_message;
+uint64_t bluetooth_power_error_serial      = 0;
+uint64_t bluetooth_power_error_seen_serial = 0;
 std::recursive_mutex bluetooth_state_mutex;
 
 constexpr const char *kBluetoothNamedOnlyConfigKey = "bt_named_only";
@@ -424,6 +475,48 @@ bool save_bluetooth_config()
     return succeeded;
 }
 
+int read_bluetooth_power_config(int fallback)
+{
+    int value = fallback;
+    try {
+        cp0_signal_config_api(
+            {"GetInt", launcher_bluetooth_power::kConfigKey, std::to_string(fallback)},
+            [&](int code, std::string data) {
+                int parsed        = 0;
+                const char *begin = data.data();
+                const char *end   = begin + data.size();
+                const auto result = std::from_chars(begin, end, parsed);
+                if (code == 0 && result.ec == std::errc{} && result.ptr == end &&
+                    (parsed == 0 || parsed == 1))
+                    value = parsed != 0 ? 1 : 0;
+            });
+    } catch (...) {
+    }
+    return value;
+}
+
+bool set_bluetooth_power_config(int value)
+{
+    bool succeeded = false;
+    try {
+        cp0_signal_config_api(
+            {"SetInt", launcher_bluetooth_power::kConfigKey, value != 0 ? "1" : "0"},
+            [&](int code, std::string) { succeeded = code == 0; });
+    } catch (...) {
+    }
+    return succeeded;
+}
+
+// SetInt mutates the live config immediately, so a failed Save must be rolled
+// back or a later page's Save would persist a value this toggle could not store.
+bool persist_bluetooth_power_config(int desired, int previous)
+{
+    if (!set_bluetooth_power_config(desired)) return false;
+    if (save_bluetooth_config()) return true;
+    if (set_bluetooth_power_config(previous)) (void)save_bluetooth_config();
+    return false;
+}
+
 bool query_bluetooth_status(bool &powered, bool &discoverable, std::string *alias_output)
 {
     bool success = false;
@@ -447,6 +540,146 @@ bool query_bluetooth_status(bool &powered, bool &discoverable, std::string *alia
     } catch (...) {
     }
     return success;
+}
+
+void bluetooth_mark_power_errors_seen()
+{
+    std::lock_guard<std::recursive_mutex> state_lock(bluetooth_state_mutex);
+    bluetooth_power_error_seen_serial = bluetooth_power_error_serial;
+}
+
+bool bluetooth_take_power_error(std::string &title, std::string &message)
+{
+    std::lock_guard<std::recursive_mutex> state_lock(bluetooth_state_mutex);
+    if (bluetooth_power_error_serial == bluetooth_power_error_seen_serial) return false;
+    bluetooth_power_error_seen_serial = bluetooth_power_error_serial;
+    title                             = bluetooth_power_error_title;
+    message                           = bluetooth_power_error_message;
+    return !title.empty() || !message.empty();
+}
+
+void bluetooth_enqueue_rfkill_status_notice(int code, const std::string &data)
+{
+    std::lock_guard<std::recursive_mutex> state_lock(bluetooth_state_mutex);
+    if (bluetooth_power_pending) return;
+    const auto sample = launcher_bluetooth_rfkill::decode_rfkill_status(code, data);
+    const auto notice = launcher_bluetooth_rfkill::describe_rfkill_state(sample);
+    if (notice.title.empty() && notice.message.empty()) return;
+    bluetooth_power_error_title  = notice.title;
+    bluetooth_power_error_message = notice.message;
+    ++bluetooth_power_error_serial;
+}
+
+void bluetooth_finish_power_attempt(uint64_t generation, bool desired_on, int previous_config,
+                                    bool success, const std::string &reason)
+{
+    std::lock_guard<std::recursive_mutex> state_lock(bluetooth_state_mutex);
+    if (!bluetooth_power_pending || bluetooth_power_pending_generation != generation) return;
+    const bool q_safety                = bluetooth_power_pending_q_safety;
+    bluetooth_power_pending            = false;
+    bluetooth_power_pending_q_safety   = false;
+    bluetooth_power_pending_target     = -1;
+    bluetooth_power_pending_generation = 0;
+    if (!launcher_bluetooth_rfkill::power_operation_current(generation)) {
+        // Superseded by BtReset (or another invalidation): keep the persisted
+        // choice as written and let the status poll re-read the adapter.
+        if (q_safety) {
+            const auto notice =
+                launcher_bluetooth_rfkill::describe_power_error(launcher_bluetooth_rfkill::kErrorCancelled);
+            bluetooth_power_error_title   = notice.title;
+            bluetooth_power_error_message = notice.message;
+            ++bluetooth_power_error_serial;
+        }
+        return;
+    }
+    if (success) {
+        bluetooth_power_state = desired_on;
+        return;
+    }
+    bluetooth_power_state = !desired_on;
+    // The adapter kept its old state; keep the stored choice in sync so the
+    // next boot follows it.
+    (void)persist_bluetooth_power_config(previous_config, desired_on ? 1 : 0);
+    if (q_safety) {
+        const auto notice = launcher_bluetooth_rfkill::describe_power_error(reason);
+        bluetooth_power_error_title   = notice.title;
+        bluetooth_power_error_message = notice.message;
+        ++bluetooth_power_error_serial;
+    }
+}
+
+void bluetooth_start_power_write(uint64_t generation, bool desired_on, int previous_config);
+
+void bluetooth_start_unblock_then_power(uint64_t generation, bool desired_on, int previous_config)
+{
+    try {
+        cp0_signal_bt_api(
+            {"BtRfkillUnblock"},
+            [generation, desired_on, previous_config](int code, std::string data) {
+                if (code != 0) {
+                    bluetooth_finish_power_attempt(
+                        generation, desired_on, previous_config, false,
+                        data.empty() ? std::string(launcher_bluetooth_rfkill::kErrorUnblockFailed) : data);
+                    return;
+                }
+                if (!launcher_bluetooth_rfkill::power_operation_current(generation)) {
+                    bluetooth_finish_power_attempt(generation, desired_on, previous_config, false,
+                                                   launcher_bluetooth_rfkill::kErrorCancelled);
+                    return;
+                }
+                bluetooth_start_power_write(generation, desired_on, previous_config);
+            });
+    } catch (...) {
+        bluetooth_finish_power_attempt(generation, desired_on, previous_config, false,
+                                       launcher_bluetooth_rfkill::kErrorUnblockFailed);
+    }
+}
+
+void bluetooth_start_power_write(uint64_t generation, bool desired_on, int previous_config)
+{
+    try {
+        cp0_signal_bt_api(
+            {"BtPower", desired_on ? "1" : "0"},
+            [generation, desired_on, previous_config](int code, std::string data) {
+                if (code == 0)
+                    bluetooth_finish_power_attempt(generation, desired_on, previous_config, true, {});
+                else
+                    bluetooth_finish_power_attempt(
+                        generation, desired_on, previous_config, false,
+                        data.empty() ? std::string("bluetooth power change failed") : data);
+            });
+    } catch (...) {
+        bluetooth_finish_power_attempt(generation, desired_on, previous_config, false,
+                                       "bluetooth power change failed");
+    }
+}
+
+void bluetooth_handle_rfkill_status_result(uint64_t generation, bool desired_on, int previous_config,
+                                           launcher_bluetooth_rfkill::PlatformMode mode,
+                                           int code, const std::string &data)
+{
+    if (!launcher_bluetooth_rfkill::power_operation_current(generation)) {
+        bluetooth_finish_power_attempt(generation, desired_on, previous_config, false,
+                                       launcher_bluetooth_rfkill::kErrorCancelled);
+        return;
+    }
+    const auto sample = launcher_bluetooth_rfkill::decode_rfkill_status(code, data);
+    const auto plan   = launcher_bluetooth_rfkill::plan_manual_power(mode, desired_on, sample);
+    switch (plan.action) {
+    case launcher_bluetooth_rfkill::ManualPowerAction::PowerOn:
+    case launcher_bluetooth_rfkill::ManualPowerAction::PowerOff:
+        bluetooth_start_power_write(generation, desired_on, previous_config);
+        break;
+    case launcher_bluetooth_rfkill::ManualPowerAction::UnblockThenPowerOn:
+        bluetooth_start_unblock_then_power(generation, desired_on, previous_config);
+        break;
+    case launcher_bluetooth_rfkill::ManualPowerAction::Refuse:
+    default:
+        bluetooth_finish_power_attempt(
+            generation, desired_on, previous_config, false,
+            plan.error.empty() ? std::string(launcher_bluetooth_rfkill::kErrorHardBlocked) : plan.error);
+        break;
+    }
 }
 
 void bluetooth_toggle_api(int cmd, void *data, bool &state, const char *command)
@@ -481,39 +714,97 @@ void bluetooth_toggle_api(int cmd, void *data, bool &state, const char *command)
                 bluetooth_discoverable_state = discoverable;
         }
         std::get<0>(*result) = state;
+        if (auto *operation_started = std::get<1>(*result)) {
+            const bool pending =
+                command && ((std::strcmp(command, "BtPower") == 0 && bluetooth_power_pending) ||
+                            (std::strcmp(command, "BtDiscoverable") == 0 && bluetooth_discoverable_pending));
+            operation_started->store(pending, std::memory_order_release);
+        }
     } else if (cmd == SettingApiActivate) {
-        if (command && ((std::strcmp(command, "BtPower") == 0 && bluetooth_power_pending) ||
-                        (std::strcmp(command, "BtDiscoverable") == 0 && bluetooth_discoverable_pending)))
-            return;
-
-        const bool next = !state;
-        if (command) {
+        const bool power_command = command && std::strcmp(command, "BtPower") == 0;
+        const bool discoverable_command = command && std::strcmp(command, "BtDiscoverable") == 0;
+        const bool next          = !state;
+        if (power_command) {
+            // While a request is pending, state mirrors the optimistic target.
+            // Activating again requests the opposite direction, so an explicit
+            // off always supersedes an unfinished on (and vice versa); an
+            // identical duplicate target is ignored.
+            if (bluetooth_power_pending && bluetooth_power_pending_target == (next ? 1 : 0)) return;
+            const int previous_config = read_bluetooth_power_config(next ? 0 : 1);
+            // Persist before touching the adapter: a toggle that cannot be
+            // remembered must not move, or the next boot would restore the
+            // old choice over it.
+            if (!persist_bluetooth_power_config(next ? 1 : 0, previous_config)) return;
+            const auto platform = launcher_bluetooth_platform::resolve_current();
+            const bool q_safety =
+                launcher_bluetooth_rfkill::requires_q_rfkill_safety(platform.mode);
+            const uint64_t generation = launcher_bluetooth_rfkill::begin_power_operation();
+            bluetooth_power_pending            = true;
+            bluetooth_power_pending_q_safety   = q_safety;
+            bluetooth_power_pending_target     = next ? 1 : 0;
+            bluetooth_power_pending_generation = generation;
+            state                 = next;
+            bluetooth_power_state = next;
             try {
-                if (std::strcmp(command, "BtPower") == 0) bluetooth_power_pending = true;
-                if (std::strcmp(command, "BtDiscoverable") == 0) bluetooth_discoverable_pending = true;
-
-                state = next;
-                cp0_signal_bt_api({command, next ? "1" : "0"}, [command, next](int code, std::string) {
-                    std::lock_guard<std::recursive_mutex> state_lock(bluetooth_state_mutex);
-                    if (std::strcmp(command, "BtPower") == 0) {
-                        bluetooth_power_pending = false;
-                        if (code != 0) bluetooth_power_state = !next;
-                    } else if (std::strcmp(command, "BtDiscoverable") == 0) {
-                        bluetooth_discoverable_pending = false;
-                        if (code != 0) bluetooth_discoverable_state = !next;
-                    }
-                });
+                if (q_safety && next) {
+                    // CardputerQ explicit on: read rfkill first; only a pure
+                    // software block is unblocked before Powered, while hard
+                    // or mixed states fail with an explicit error.
+                    cp0_signal_bt_api(
+                        {"BtRfkillStatus"},
+                        [generation, next, previous_config,
+                         mode = platform.mode](int code, std::string data) {
+                            bluetooth_handle_rfkill_status_result(
+                                generation, next, previous_config, mode, code, data);
+                        });
+                } else {
+                    cp0_signal_bt_api(
+                        {"BtPower", next ? "1" : "0"},
+                        [generation, next, previous_config](int code, std::string data) {
+                            if (code == 0)
+                                bluetooth_finish_power_attempt(generation, next, previous_config, true, {});
+                            else
+                                bluetooth_finish_power_attempt(
+                                    generation, next, previous_config, false,
+                                    data.empty() ? std::string("bluetooth power change failed") : data);
+                        });
+                }
             } catch (...) {
-                if (std::strcmp(command, "BtPower") == 0) {
-                    bluetooth_power_pending = false;
-                    bluetooth_power_state   = !next;
-                } else if (std::strcmp(command, "BtDiscoverable") == 0) {
-                    bluetooth_discoverable_pending = false;
-                    bluetooth_discoverable_state   = !next;
+                bluetooth_power_pending            = false;
+                bluetooth_power_pending_q_safety   = false;
+                bluetooth_power_pending_target     = -1;
+                bluetooth_power_pending_generation = 0;
+                bluetooth_power_state              = !next;
+                (void)persist_bluetooth_power_config(previous_config, next ? 1 : 0);
+                if (q_safety && next) {
+                    const auto notice =
+                        launcher_bluetooth_rfkill::describe_power_error("bluetooth service unavailable");
+                    bluetooth_power_error_title   = notice.title;
+                    bluetooth_power_error_message = notice.message;
+                    ++bluetooth_power_error_serial;
                 }
             }
-        } else {
+            return;
+        }
+        if (!discoverable_command) {
+            if (command) return;
             state = next;
+            return;
+        }
+        if (bluetooth_discoverable_pending) return;
+        bluetooth_discoverable_pending = true;
+        state = next;
+        try {
+            cp0_signal_bt_api(
+                {"BtDiscoverable", next ? "1" : "0"},
+                [next](int code, std::string) {
+                    std::lock_guard<std::recursive_mutex> state_lock(bluetooth_state_mutex);
+                    bluetooth_discoverable_pending = false;
+                    if (code != 0) bluetooth_discoverable_state = !next;
+                });
+        } catch (...) {
+            bluetooth_discoverable_pending = false;
+            bluetooth_discoverable_state   = !next;
         }
     }
 }
@@ -619,7 +910,16 @@ void UISettingTreePage::create_page_detail()
             mode_tree.append_child(dark_time, SettingEntry{"10S"});
             mode_tree.append_child(dark_time, SettingEntry{"30S"});
             mode_tree.append_child(dark_time, SettingEntry{"60S"});
+            mode_tree.append_child(dark_time, SettingEntry{"120S"});
+            mode_tree.append_child(dark_time, SettingEntry{"180S"});
             mode_tree.append_child(dark_time, SettingEntry{"300S"});
+        }
+        {
+            NodeIter lock_pin = mode_tree.append_child(
+                screen, SettingEntry{"Lock PIN", settings_lock_pin_page_factory, PageType::FullCustom});
+            lock_pin->icon_enabled = true;
+            lock_pin->Componens_api.append(settings_lock_pin_status_api);
+            lock_pin->status_read_policy = SettingStatusReadPolicy::Direct;
         }
     }
 
@@ -651,7 +951,11 @@ void UISettingTreePage::create_page_detail()
 
     {
         NodeIter bluetooth = mode_tree.append_child(root, SettingEntry{"Bluetooth", bluetooth_roller_page_factory});
-        mode_tree.append_child(bluetooth, SettingEntry{"Power", bluetooth_power_api, true});
+        NodeIter bluetooth_power =
+            mode_tree.append_child(bluetooth, SettingEntry{"Power", bluetooth_power_api, true});
+        // Poll on the LVGL thread so pending/wait and a failed toggle rollback
+        // refresh the status icon instead of leaving the optimistic state.
+        bluetooth_power->status_read_policy = SettingStatusReadPolicy::Direct;
         mode_tree.append_child(bluetooth, SettingEntry{"Alias: ", bluetooth_alias_page_factory});
         mode_tree.append_child(bluetooth, SettingEntry{"Discoverable", bluetooth_discoverable_api, true});
         mode_tree.append_child(bluetooth, SettingEntry{"Named Only", bluetooth_named_only_api, true});
@@ -661,15 +965,22 @@ void UISettingTreePage::create_page_detail()
     }
 
     {
+        NodeIter keyboard = mode_tree.append_child(root, SettingEntry{"Keyboard", roller_page_factory});
+        NodeIter external_keyboard =
+            mode_tree.append_child(keyboard, SettingEntry{"External", external_keyboard_api, true});
+        external_keyboard->status_read_policy = SettingStatusReadPolicy::Direct;
+    }
+
+    {
         NodeIter ext_port = mode_tree.append_child(root, SettingEntry{"ExtPort", roller_page_factory});
-        mode_tree.append_child(
-            ext_port,
-            SettingEntry{"Ext 5V", std::bind(&ext_port_com, "EXT5V", std::placeholders::_1,
-                                              std::placeholders::_2), true});
-        mode_tree.append_child(
-            ext_port,
-            SettingEntry{"Grove 5V", std::bind(&ext_port_com, "GROVE5V", std::placeholders::_1,
-                                                std::placeholders::_2), true});
+        for (const ExtPortEntry &entry : ext_port_entries(launcher_board_info::board_type())) {
+            mode_tree.append_child(
+                ext_port,
+                SettingEntry{entry.label,
+                             std::bind(&ext_port_com, std::string(entry.port), std::placeholders::_1,
+                                       std::placeholders::_2),
+                             true});
+        }
     }
 
     {
@@ -688,7 +999,9 @@ void UISettingTreePage::create_page_detail()
     mode_tree.append_child(root, SettingEntry{"Launcher", roller_page_factory});
 #endif
 
-    {
+    // Developer hosts the CardputerZero ADB switch/guide; CardputerQ does not
+    // expose this settings entry.
+    if (launcher_board_info::board_type() != launcher_board_info::BoardType::CardputerQ) {
         NodeIter developer = mode_tree.append_child(root, SettingEntry{"Developer", roller_page_factory});
         SettingEntry adb_entry{"ADB", LvSettingAdbGuidePage3::toggle_setting, true};
         adb_entry.status_read_policy = SettingStatusReadPolicy::Direct;
@@ -745,11 +1058,15 @@ void UISettingTreePage::create_page_detail()
         mode_tree.append_child(system,
                                SettingEntry{"Software", settings_update_page_factory, PageType::FullCustom});
         mode_tree.append_child(system,
+                               SettingEntry{"Board", settings_board_page_factory, PageType::FullCustom});
+        mode_tree.append_child(system,
                                SettingEntry{"Storage", settings_storage_page_factory, PageType::FullCustom});
         mode_tree.append_child(system,
                                SettingEntry{"Licenses", settings_credit_page_factory, PageType::FullCustom});
         settings_t12b::append_boot_action_child(
             mode_tree, system, settings_t12b::boot_actions::Action::Reboot, confirm_page3_factory);
+        settings_t12b::append_boot_action_child(
+            mode_tree, system, settings_t12b::boot_actions::Action::Shutdown, confirm_page3_factory);
     }
 
 }

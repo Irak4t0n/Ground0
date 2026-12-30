@@ -107,7 +107,11 @@ typedef enum {
 typedef void (*cp0_sudo_output_cb_t)(const char *data, size_t size, void *user);
 typedef void (*cp0_sudo_complete_cb_t)(cp0_sudo_result_t result, int exit_code, void *user);
 
+#define CP0_EXTERNAL_KEYBOARD_CONFIG_KEY "external_keyboard"
+#define CP0_EXTERNAL_KEYBOARD_DEFAULT_ENABLED 0
+
 const char *cp0_file_path_c(const char *file);
+int cp0_external_keyboard_config_enabled(void);
 
 int cp0_dir_list(const char *path, cp0_dirent_t *entries, int max_entries, int *out_count);
 cp0_watcher_t cp0_dir_watch_start(const char *path);
@@ -137,6 +141,16 @@ int cp0_wifi_radio_set_enabled(int enabled);
 int cp0_process_exec_blocking(const char *exec_path, int keep_root);
 cp0_pid_t cp0_process_spawn(const char *exec_path, int keep_root);
 void cp0_process_stop(cp0_pid_t pid);
+/*
+ * Check whether lock_path is held by a POSIX fcntl record lock or a BSD flock
+ * (the page UI lock protocol). `holder_pid` may be NULL when only the locked
+ * state is needed. Returns:
+ *    0 - not locked; *holder_pid = 0
+ *   >0 - locked; *holder_pid is the holder PID when discoverable (Linux
+ *        /proc/locks), otherwise *holder_pid = 0 and the return value is 1
+ *   -1 - error (empty path, open/stat failure, non-regular file, unsupported
+ *        probe)
+ */
 int cp0_process_check_lock(const char *lock_path, int *holder_pid);
 void cp0_process_kill(int pid, int grace_ms);
 void cp0_system_shutdown(void);
@@ -190,6 +204,23 @@ cp0_battery_info_t cp0_battery_read(void);
 int cp0_backlight_read(void);
 int cp0_backlight_max(void);
 int cp0_backlight_write(int val);
+/* Red status LED staging for the screen-off state: suspend turns the trigger
+ * off and the led dark while remembering the previous trigger and brightness;
+ * restore brings them back.  Both degrade to a no-op (negative return) when
+ * the sysfs nodes are missing or not writable. */
+int cp0_status_led_suspend(void);
+void cp0_status_led_restore(void);
+/* CPU frequency staging: 1 pins the cpufreq governor to powersave, 0 restores
+ * the previously active governor.  Negative when the node is not writable. */
+int cp0_cpufreq_powersave_set(int enable);
+/* Startup safety net: if the governor is still sitting on powersave from a
+ * previous process that died during the screen-off stage, restore the
+ * platform default (ondemand).  Returns 1 when a stale pin was cleared. */
+int cp0_cpufreq_wake_reset(void);
+/* LCD panel power through the framebuffer blanking ioctl: 1 blanks the panel
+ * (display off + MIPI sleep), 0 wakes it again and flushes the framebuffer
+ * back.  0 on success, negative when no framebuffer can be blanked. */
+int cp0_panel_fb_blank(int blank);
 void cp0_time_str(char *buf, int buf_size);
 
 #ifdef __cplusplus

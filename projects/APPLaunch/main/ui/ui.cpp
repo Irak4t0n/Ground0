@@ -10,8 +10,10 @@
 // Project name: zero
 
 #include "ui.h"
+#include "launcher_bluetooth_power.h"
 #include "launcher_media_controls.h"
 #include "launcher_ui_app_page.hpp"
+#include "model/board_info_model.hpp"
 #include "ui_low_battery.h"
 #include "ui_global_hint.h"
 #include "ui_loading.h"
@@ -33,29 +35,73 @@
 std::unique_ptr<LauncherUiRuntime> home;
 
 namespace launcher_ui {
+namespace {
+bool external_ui_locked = false;
+lv_group_t *external_ui_saved_group = nullptr;
+}
 
 void init()
 {
     if (home)
         return;
+    /* Cache the board's devicetree compatible list once at startup so
+     * Settings -> System -> Board renders from the runtime KV database. */
+    if (launcher_board_info::cache_compatible_at_startup()) {
+        SLOGI("[BOOT] board compatible cached from %s", launcher_board_info::kCompatiblePath);
+    } else {
+        SLOGW("[BOOT] board compatible unavailable at %s", launcher_board_info::kCompatiblePath);
+    }
     /* Cache the system volume once here so the shortcut OSD and
      * Settings -> Speaker share one value for the whole launcher session. */
     launcher_media_controls::start_volume_cache();
     cp0_keyboard_set_global_key_handler(ui_global_hint::on_key);
     home = std::make_unique<LauncherUiRuntime>();
     home->start();
+    launcher_bluetooth_power::restore_startup_power();
     launcher_battery_ui::init_warning();
 }
 
 void deinit()
 {
     cp0_keyboard_set_global_key_handler(nullptr);
+    launcher_bluetooth_power::stop_restore();
     launcher_media_controls::stop_volume_cache();
     ui_global_hint::shutdown();
     launcher_battery_ui::shutdown_warning();
     ui_loading::shutdown();
     ui_screensaver_deinit();
     home.reset();
+}
+
+// Called by APPLaunch's own page UI lock (main/ui/launcher_ui_lock.{hpp,cpp})
+// when another program takes (true) or releases (false) the screen token. This
+// UI lock is APPLaunch-only: programs built on cp0_lvgl never reach this code,
+// and external apps do not use the page UI lock.
+void set_external_ui_lock(bool locked)
+{
+    if (locked == external_ui_locked) return;
+    external_ui_locked = locked;
+    lv_indev_t *indev = lv_indev_get_next(nullptr);
+    if (locked) {
+        // C3: unlike Launch::launch_Exec, a page UI lock takeover does not tear
+        // down the lock screen or deep sleep. Snapshot the launcher's screen
+        // state and freeze its countdowns while the external process draws;
+        // the keypad input group is detached for the same window.
+        ui_screensaver_external_handover_begin();
+        external_ui_saved_group = indev ? lv_indev_get_group(indev) : nullptr;
+        if (indev) lv_indev_set_group(indev, nullptr);
+        SLOGI("[UI_LOCK] external process owns the screen; launcher state preserved");
+    } else {
+        if (indev) lv_indev_set_group(indev, external_ui_saved_group);
+        external_ui_saved_group = nullptr;
+        // Restore the snapshotted lock/deep-sleep/backlight state and resume
+        // the frozen countdowns with their remaining time.
+        ui_screensaver_external_handover_end();
+        // The external holder may have changed the system mixer volume; refresh
+        // the KV-backed cache after the screen state is restored.
+        launcher_media_controls::refresh_volume_cache();
+        SLOGI("[UI_LOCK] screen returned to launcher; prior state restored");
+    }
 }
 
 } // namespace launcher_ui

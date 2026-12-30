@@ -5,9 +5,14 @@
  */
 
 #include "cp0_lvgl_app.h"
+#include "cp0_lvgl_app_runner.hpp"
 #include "cp0_esc_state.h"
+#include "cp0_keyboard_navigation_contract.h"
 #include "keyboard_input.h"
 #include "lvgl/lvgl.h"
+#if defined(_WIN32)
+#include "hal_lvgl_bsp.h"
+#endif
 
 #include <SDL2/SDL.h>
 
@@ -112,6 +117,7 @@ namespace {
 
 std::atomic<int> keyboard_input_context{KBD_INPUT_CONTEXT_NAVIGATION};
 cp0_keyboard_key_filter_t keyboard_key_filter = nullptr;
+std::atomic<bool> web_external_handover{false};
 
 struct WebKeyboard {
     key_item current{};
@@ -304,6 +310,9 @@ void fill_key_meta(WebKeyboard *kbd, const SDL_KeyboardEvent *event)
     kbd->current.key_state = event->repeat ? KBD_KEY_REPEATED : KBD_KEY_PRESSED;
     kbd->current.codepoint = ctrl_to_lv_key(event->keysym.sym);
     kbd->current.input_context = cp0_keyboard_get_input_context();
+    kbd->current.semantic_key = cp0_keyboard_semantic_key(
+        kbd->current.key_code, kbd->current.input_context);
+    kbd->current.builtin = true;
 
     SDL_Keymod mods = SDL_GetModState();
     if (mods & KMOD_SHIFT) kbd->current.mods |= KBD_MOD_SHIFT;
@@ -339,6 +348,7 @@ void set_text_key(WebKeyboard *kbd, const char *utf8)
     }
     std::snprintf(kbd->current.utf8, sizeof(kbd->current.utf8), "%s", utf8 ? utf8 : "");
     kbd->current.codepoint = utf8_first_codepoint(kbd->current.utf8);
+    kbd->current.builtin = true;
 }
 
 void enqueue_key(const key_item *event)
@@ -347,8 +357,14 @@ void enqueue_key(const key_item *event)
     if (!elm) return;
     *elm = *event;
     elm->flage = 0;
+    elm->builtin = true;
 
-    if (elm->key_code == KEY_ESC) cp0_esc_state_write(elm->key_state);
+    if (elm->key_code == KEY_ESC) {
+        if (web_external_handover.load(std::memory_order_acquire))
+            cp0_esc_state_reset();
+        else
+            cp0_esc_state_write(elm->key_state);
+    }
 
     if (LVGL_RUN_FLAGE) {
         pthread_mutex_lock(&keyboard_mutex);
@@ -388,7 +404,10 @@ void web_keyboard_read(lv_indev_t *, lv_indev_data_t *data)
             if (root) lv_obj_send_event(root, static_cast<lv_event_code_t>(LV_EVENT_KEYBOARD), elm);
 
             if (!intercept) {
-                data->key = linux_key_to_lv(elm->key_code);
+                const uint32_t semantic = elm->semantic_key
+                                              ? elm->semantic_key
+                                              : elm->key_code;
+                data->key = linux_key_to_lv(semantic);
                 if (data->key)
                     data->state = static_cast<lv_indev_state_t>(elm->key_state);
             }
@@ -424,24 +443,45 @@ void copy_cstr(char *dst, size_t dst_size, const char *src)
     std::snprintf(dst, dst_size, "%s", src ? src : "");
 }
 
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+bool has_parent_component(const std::string &path)
+{
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const std::size_t end = path.find_first_of("/\\", start);
+        const std::size_t length = (end == std::string::npos ? path.size() : end) - start;
+        if (length == 2 && path.compare(start, length, "..") == 0) return true;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return false;
+}
+#endif
+
 std::string web_resource_path(const std::string &file)
 {
     if (file.empty()) return "";
     if (file == "applications") return "/applications";
-    if (file == "lock_file") return "/tmp/M5CardputerZero-APPLaunch.lock";
     if (file == "keyboard_device" || file == "keyboard_map") return "";
     if (file.size() > 0 && file[0] == '/') return file;
 
+#if defined(_WIN32)
+    // The native Windows executable shares this runtime with Web, but its
+    // packaged resources live beside the executable, not at a web root.
+    const std::string resource_root = "APPLaunch/share";
+#else
+    const std::string resource_root;
+#endif
     auto has_ext = [&](const char *ext) {
         return file.size() >= std::strlen(ext) &&
                file.compare(file.size() - std::strlen(ext), std::strlen(ext), ext) == 0;
     };
     if (has_ext(".png") || has_ext(".jpg") || has_ext(".jpeg") || has_ext(".gif") || has_ext(".svg"))
-        return "/images/" + file;
+        return resource_root + "/images/" + file;
     if (has_ext(".wav") || has_ext(".mp3") || has_ext(".ogg"))
-        return "/audio/" + file;
+        return resource_root + "/audio/" + file;
     if (has_ext(".ttf") || has_ext(".otf"))
-        return "/font/" + file;
+        return resource_root + "/font/" + file;
     return file;
 }
 
@@ -454,10 +494,43 @@ std::string cp0_file_path(std::string file)
 
 extern "C" {
 
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+void emu_init_resource_paths(void)
+{
+    // APPLaunch now resolves assets through the filesystem signal, rather than
+    // calling the legacy cp0_file_path wrapper. Keep this registration across
+    // UI resets, without accumulating duplicate callbacks.
+    static const auto connection = cp0_signal_filesystem_api.append(
+        [](std::list<std::string> args, std::function<void(int, std::string)> callback) {
+            if (!callback) return;
+            if (args.empty() || args.front() != "Path") {
+                callback(-2, "unsupported emulator filesystem command");
+                return;
+            }
+            if (args.size() != 2 || args.back().find('\0') != std::string::npos ||
+                has_parent_component(args.back())) {
+                callback(-1, "invalid Path arguments");
+                return;
+            }
+            callback(0, web_resource_path(args.back()));
+        });
+    (void)connection;
+}
+#endif
+
+
 __attribute__((weak)) void ui_global_hint_on_key(const key_item *) {}
 
 void keyboard_pause(void) {}
 void keyboard_resume(void) {}
+void cp0_keyboard_set_external_handover(bool active)
+{
+    web_external_handover.store(active, std::memory_order_release);
+    if (active) cp0_esc_state_reset();
+}
+void cp0_keyboard_resume_from_handover(void) {}
+bool cp0_keyboard_take_discarded_shift(void) { return false; }
+void cp0_keyboard_discard_pending_events(void) {}
 void *keyboard_read_thread(void *) { return nullptr; }
 void kbd_dump_keymap_table(void) {}
 
@@ -669,3 +742,8 @@ void cp0_time_str(char *buf, int buf_size)
 }
 
 } // extern "C"
+
+void cp0_lvgl_set_idle(bool idle)
+{
+    (void)idle;
+}

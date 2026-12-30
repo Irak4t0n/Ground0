@@ -1328,6 +1328,12 @@ void Ground0Home::move(int delta)
     bind();
 }
 
+// The number pad of an external keyboard has an Enter key of its own.
+static bool is_enter(uint32_t code)
+{
+    return code == KEY_ENTER || code == KEY_KPENTER;
+}
+
 Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
 {
     if (!root_) return Action::None;
@@ -1370,7 +1376,7 @@ Ground0Home::Action Ground0Home::handle_key(const struct key_item &item)
     }
 
     if (item.key_state == KBD_KEY_RELEASED) {
-        if (code != KEY_ENTER || visible_.empty()) return Action::None;
+        if (!is_enter(code) || visible_.empty()) return Action::None;
         if (selected_ < visible_.size() && items_[visible_[selected_]].command >= 0) {
             run_command(items_[visible_[selected_]].command);   // a desktop tile
             return Action::Handled;
@@ -1465,7 +1471,7 @@ Ground0Home::Action Ground0Home::handle_search_key(const struct key_item &item)
     const uint32_t code = item.key_code;
 
     if (item.key_state == KBD_KEY_RELEASED) {
-        if (code != KEY_ENTER || visible_.empty()) return Action::None;
+        if (!is_enter(code) || visible_.empty()) return Action::None;
         // Leave search with the chosen app selected, then let the owner launch it.
         const std::size_t chosen = selected();
         const int command = items_[chosen].command;
@@ -1516,7 +1522,7 @@ Ground0Home::Action Ground0Home::handle_search_key(const struct key_item &item)
         refilter(0);
         return Action::Handled;
     }
-    if (code == KEY_ENTER) return Action::Handled;
+    if (is_enter(code)) return Action::Handled;
 
     const unsigned char first = static_cast<unsigned char>(item.utf8[0]);
     if (first >= 0x20 && first != 0x7F && !(item.mods & (KBD_MOD_CTRL | KBD_MOD_ALT)) &&
@@ -1907,7 +1913,7 @@ Ground0Home::Action Ground0Home::handle_ask_key(const struct key_item &item)
         launcher_toast().show("Update cancelled");
         return Action::Handled;
     }
-    if (code == KEY_ENTER) {
+    if (is_enter(code)) {
         if (item.key_state != KBD_KEY_PRESSED || secret_.empty()) return Action::Handled;
         std::string password;
         password.swap(secret_);
@@ -2167,7 +2173,7 @@ Ground0Home::Action Ground0Home::handle_quick_key(const struct key_item &item)
         return Action::Handled;
     }
     if (item.key_state != KBD_KEY_PRESSED) return Action::Handled;
-    if (code == KEY_ENTER || code == KEY_SPACE)
+    if (is_enter(code) || code == KEY_SPACE)
         act_quick();
     else if (code == KEY_Q || code == KEY_ESC)
         close_quick();

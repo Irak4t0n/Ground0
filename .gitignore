@@ -42,3 +42,5 @@ runpool*
 RUNPOOL-VERDICT.md
 council
 .workbuddy
+examples/ui-lock-demo/
+ignore_*

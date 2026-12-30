@@ -8,14 +8,19 @@
 #include "ui_low_battery.h"
 
 #include "cp0_lvgl_app.h"
+#include "cp0_lvgl_app_runner.hpp"
 #include "cp0_enum_cast.h"
+#include "cp0_esc_state.h"
+#include "cp0_status_pause.h"
 #include "hal_lvgl_bsp.h"
 #include "keyboard_input.h"
+#include "keyboard_text_input.hpp"
 #include "launcher_media_controls.h"
 #include "launcher_platform.hpp"
 #include "launcher_toast.h"
 #include "lvgl/lvgl.h"
 #include "lvgl/src/draw/lv_image_decoder_private.h"
+#include "model/lockscreen_pin.hpp"
 #include "model/lockscreen_state_model.hpp"
 #include "model/lockscreen_wallpaper.hpp"
 #include "model/screensaver_model.hpp"
@@ -25,6 +30,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <string>
 #include <utility>
@@ -36,6 +42,11 @@ constexpr uint32_t kHoldPollMs = 100;
 constexpr uint32_t kExitAnimationMs = 350;
 /* Shown once the idle TAB hold matures past the model's hint delay. */
 constexpr const char *kHoldHintText = "Hold TAB for 3s to lock";
+#if defined(__linux__) && !defined(HAL_PLATFORM_SDL)
+constexpr const char *kLvglWallpaperRoot = "/usr/share/APPLaunch/";
+#else
+constexpr const char *kLvglWallpaperRoot = "";
+#endif
 
 class LockscreenBackgroundCache
 {
@@ -106,6 +117,62 @@ LockscreenBackgroundCache s_background_cache;
 /* Raw backlight value captured when the panel is forced dark, or -1 while the
  * backlight is under normal control. */
 int s_screen_off_backlight_raw = -1;
+/* Deep panel sleep stage: once the black state has held for the configured
+ * panel-sleep delay, the SPI panel itself is blanked (display off + MIPI
+ * sleep), the CPU governor is pinned to powersave and every LVGL timer is
+ * stopped, so the process sleeps on the input semaphore until a key arrives.
+ * Any key reverses the whole stage. */
+bool s_deep_asleep = false;
+/* Tick when the current black state began, or 0 while the panel is lit. */
+uint32_t s_black_since = 0;
+
+/* ---- page UI lock hand-over (C3) ----------------------------------------
+ * Another program owns the framebuffer through the page UI lock for an
+ * unknown duration.  Unlike the explicit external-app launch path
+ * (ui_screensaver_set_foreground()), the lock screen, deep sleep and backlight
+ * state are not torn down: begin snapshots and freezes them, end restores
+ * them.  Only one hand-over can be active; duplicate begin/end calls are
+ * harmless so the runner can report transitions idempotently. */
+struct ExternalHandoverSnapshot
+{
+    bool active = false;
+    uint32_t start_tick = 0;
+    bool lock_active = false;
+    LockscreenState lock_state = LockscreenState::Locked;
+    bool foreground = true;
+    bool deep_asleep = false;
+    /* The process-local status pause flag captured at begin. */
+    bool status_paused = false;
+    /* Raw backlight at begin and the screen-off stage's remembered value
+     * (-1 while the backlight is under normal control). */
+    int backlight_raw = -1;
+    int screen_off_backlight_raw = -1;
+    uint32_t black_since = 0;
+};
+ExternalHandoverSnapshot s_handover;
+
+constexpr size_t kHandoverSwallowedKeyCodes = 768;
+unsigned char s_handover_swallowed_keys[2][kHandoverSwallowedKeyCodes];
+
+void clear_handover_swallowed_keys()
+{
+    std::memset(s_handover_swallowed_keys, 0, sizeof(s_handover_swallowed_keys));
+}
+
+void note_handover_swallowed_key(uint32_t code, bool builtin, bool pressed)
+{
+    if (code >= kHandoverSwallowedKeyCodes) return;
+    s_handover_swallowed_keys[builtin ? 1 : 0][code] = pressed ? 1u : 0u;
+}
+
+bool consume_handover_swallowed_key(uint32_t code, bool builtin)
+{
+    if (code >= kHandoverSwallowedKeyCodes) return false;
+    unsigned char &slot = s_handover_swallowed_keys[builtin ? 1 : 0][code];
+    if (!slot) return false;
+    slot = 0;
+    return true;
+}
 
 /* ---- per-user wallpaper override ---------------------------------------
  * The optional ~/.config/APPLaunch/config.json entry replaces the packaged
@@ -155,9 +222,10 @@ void prepare_lockscreen_background()
     const std::string default_path = launcher_platform::path("lockscreen.png");
     const lockscreen_wallpaper::Choice choice =
         select_lockscreen_wallpaper(default_path);
+    const std::string decode_path = lockscreen_wallpaper::to_lvgl_path(choice.path, kLvglWallpaperRoot);
 
     if (choice.overridden) {
-        if (s_background_cache.load(choice.path, lockscreen_wallpaper::kMaxPixels)) {
+        if (s_background_cache.load(decode_path, lockscreen_wallpaper::kMaxPixels)) {
             SLOGI("[LOCK] using the configured wallpaper: %s", choice.path.c_str());
             return;
         }
@@ -168,7 +236,7 @@ void prepare_lockscreen_background()
         s_background_cache.reset();
     }
 
-    if (!s_background_cache.load(default_path)) {
+    if (!s_background_cache.load(lockscreen_wallpaper::to_lvgl_path(default_path, kLvglWallpaperRoot))) {
         SLOGW("[LOCK] failed to decode the packaged wallpaper: %s",
               default_path.c_str());
     }
@@ -296,6 +364,40 @@ void update_timer_period()
     lv_timer_set_period(s_timer, s_model.hold_pending() ? kHoldPollMs : kIdleCheckMs);
 }
 
+/* Stage 2 of the screen-off sequence, after the black state has held for the
+ * configured delay: blank the panel itself, pin the CPU governor and stop
+ * every LVGL timer - including this file's own - so the process sleeps on the
+ * input semaphore until a key posts it.  Key input does not depend on timers,
+ * so wake-up stays instant. */
+void deep_sleep_enter() noexcept
+{
+    if (s_deep_asleep) return;
+    try {
+        if (cp0_panel_fb_blank(1) != 0)
+            SLOGW("[POWER] panel blank failed; continuing with the idle stage");
+        if (cp0_cpufreq_powersave_set(1) != 0)
+            SLOGW("[POWER] cpufreq powersave unavailable");
+    } catch (...) {
+    }
+    s_deep_asleep = true;
+    lv_timer_enable(false);
+    cp0_lvgl_set_idle(true);
+}
+
+/* Reverse of deep_sleep_enter(); idempotent, called from every exit path. */
+void deep_sleep_exit() noexcept
+{
+    if (!s_deep_asleep) return;
+    s_deep_asleep = false;
+    cp0_lvgl_set_idle(false);
+    lv_timer_enable(true);
+    try {
+        (void)cp0_cpufreq_powersave_set(0);
+        (void)cp0_panel_fb_blank(0);
+    } catch (...) {
+    }
+}
+
 void suspend_screen_off_backlight() noexcept
 {
     if (s_screen_off_backlight_raw >= 0) return;
@@ -304,18 +406,30 @@ void suspend_screen_off_backlight() noexcept
     } catch (...) {
         s_screen_off_backlight_raw = -1;
     }
+    /* Stage 1: with the backlight gone, the periodic UI refreshers (clock,
+     * status, battery) and the network status polling stand down for the whole
+     * dark period, and the red status LED follows the panel dark.  Wi-Fi
+     * itself stays connected. */
+    cp0_status_pause_set(1);
+    (void)cp0_status_led_suspend();
 }
 
 void release_screen_off_backlight() noexcept
 {
-    if (s_screen_off_backlight_raw < 0) return;
-    const int raw = s_screen_off_backlight_raw;
-    /* Clear first so a throwing backend cannot latch the panel dark. */
-    s_screen_off_backlight_raw = -1;
-    try {
-        launcher_media_controls::restore_backlight(raw);
-    } catch (...) {
+    deep_sleep_exit();
+    if (s_screen_off_backlight_raw >= 0) {
+        /* Waking the panel comes first so the restored frame lands on a lit panel. */
+        const int raw = s_screen_off_backlight_raw;
+        /* Clear first so a throwing backend cannot latch the panel dark. */
+        s_screen_off_backlight_raw = -1;
+        s_black_since = 0;
+        try {
+            launcher_media_controls::restore_backlight(raw);
+        } catch (...) {
+        }
     }
+    (void)cp0_status_led_restore();
+    cp0_status_pause_set(0);
 }
 
 void suspend_system_sound() noexcept
@@ -339,6 +453,9 @@ bool prepare_system_sound() noexcept
 
 void start_system_sound_prepare() noexcept
 {
+#if defined(__EMSCRIPTEN__)
+    return;
+#else
     try {
         if (s_audio_prepare_future.valid())
             (void)s_audio_prepare_future.get();
@@ -346,6 +463,7 @@ void start_system_sound_prepare() noexcept
             std::launch::async, [] { return prepare_system_sound(); });
     } catch (...) {
     }
+#endif
 }
 
 bool finish_system_sound_prepare() noexcept
@@ -370,8 +488,10 @@ void curtain_exit_anim_exec(void *object, int32_t y) noexcept
 
 void finish_screensaver_exit() noexcept
 {
+    deep_sleep_exit();
     (void)finish_system_sound_prepare();
     release_screen_off_backlight();
+    s_black_since = 0;
     try {
         if (s_overlay) {
             lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
@@ -417,14 +537,18 @@ void overlay_delete_cb(lv_event_t *event) noexcept
         s_hint = nullptr;
         s_exiting = false;
         s_model.deactivate();
+        deep_sleep_exit();
         release_screen_off_backlight();
+        s_black_since = 0;
         update_timer_period();
     } catch (...) {
         s_overlay = nullptr;
         if (s_hint) lv_obj_delete(s_hint);
         s_hint = nullptr;
         s_exiting = false;
+        deep_sleep_exit();
         release_screen_off_backlight();
+        s_black_since = 0;
         update_timer_period();
         try {
             s_model.deactivate();
@@ -445,12 +569,55 @@ void hint_delete_cb(lv_event_t *event) noexcept
     }
 }
 
+void load_pin_config()
+{
+    bool succeeded = false;
+    std::string record;
+    try {
+        cp0_signal_config_api({"GetStr", lockscreen_pin::kConfigKey, ""},
+                              [&](int code, std::string data) {
+                                  succeeded = code == 0;
+                                  if (succeeded) record = std::move(data);
+                              });
+    } catch (...) {
+        succeeded = false;
+        lockscreen_pin::wipe(record);
+    }
+    if (!succeeded) {
+        SLOGW("[LOCK] failed to read the lockscreen PIN config");
+        lockscreen_pin::wipe(record);
+    } else if (!record.empty() && !lockscreen_pin::record_valid(record)) {
+        SLOGW("[LOCK] ignoring the invalid lockscreen PIN config");
+        lockscreen_pin::wipe(record);
+    }
+    s_lock.set_pin_record(record);
+    lockscreen_pin::wipe(record);
+}
+
 int timeout_seconds() noexcept
 {
     try {
     bool succeeded = false;
     std::string response;
     cp0_signal_config_api({"GetInt", "dark_time", "30"},
+                          [&](int code, std::string data) {
+                              succeeded = code == 0;
+                              response = std::move(data);
+                          });
+    return screensaver_timeout_from_config(succeeded, response);
+    } catch (...) {
+        return screensaver_timeout_from_config(false, {});
+    }
+}
+
+/* Delay before the black state deepens into the panel-sleep stage; 0 keeps the
+ * device on the backlit-dark stage indefinitely. */
+int panel_sleep_seconds() noexcept
+{
+    try {
+    bool succeeded = false;
+    std::string response;
+    cp0_signal_config_api({"GetInt", "panel_sleep_time", "30"},
                           [&](int code, std::string data) {
                               succeeded = code == 0;
                               response = std::move(data);
@@ -544,11 +711,11 @@ void stop_screensaver(bool was_active = false, bool animated = false)
     finish_screensaver_exit();
 }
 
-/* (1) locked: pure black over the whole display.  Both entry points (the idle
- * timeout and the long-press gesture) start here, so they behave identically.
- * The backlight goes down as a power optimisation, never as the reason the
- * screen looks black. */
-void enter_lockscreen()
+/* (1) locked: pure black over the whole display.  Every entry point (idle
+ * timeout, long-press gesture, and startup PIN lock) starts here, so they
+ * behave identically.  The backlight goes down as a power optimisation, never
+ * as the reason the screen looks black. */
+void enter_lockscreen_loaded()
 {
     create_objects();
     if (!s_overlay)
@@ -569,6 +736,7 @@ void enter_lockscreen()
 
     suspend_system_sound();
     suspend_screen_off_backlight();
+    s_black_since = now;
     play_lockscreen_sound("lock.mp3");
 
     lv_obj_move_foreground(s_overlay);
@@ -577,13 +745,35 @@ void enter_lockscreen()
     if (s_timer) lv_timer_reset(s_timer);
 }
 
-/* (2)/(3): restore the backlight and replace the top-bar title with the hint. */
+void enter_lockscreen()
+{
+    load_pin_config();
+    enter_lockscreen_loaded();
+}
+
+std::string pin_entry_hint()
+{
+    if (s_lock.pin_error()) return "Wrong PIN";
+    std::string hint = "PIN: ";
+    const std::size_t entered = std::min<std::size_t>(s_lock.pin_digits_entered(), lockscreen_pin::kPinLength);
+    for (std::size_t index = 0; index < lockscreen_pin::kPinLength; ++index)
+        hint.push_back(index < entered ? '*' : '_');
+    return hint;
+}
+
+/* (2)/(3)/(4): restore the backlight and replace the top-bar title with the hint. */
 void show_lockscreen_panel()
 {
     apply_panel(wake_panel());
     lv_obj_move_foreground(s_overlay);
     lv_obj_clear_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
     release_screen_off_backlight();
+    s_black_since = 0;
+    if (s_lock.state() == LockscreenState::PinEntry) {
+        const std::string hint = pin_entry_hint();
+        show_hint(hint.c_str());
+        return;
+    }
     show_hint(s_lock.state() == LockscreenState::Armed
                   ? "Press ENTER to unlock"
                   : "Press TAB to unlock");
@@ -595,6 +785,7 @@ void sleep_lockscreen()
     apply_panel(full_screen_panel());
     hide_hint();
     suspend_screen_off_backlight();
+    s_black_since = lv_tick_get();
     play_lockscreen_sound("lock.mp3");
 }
 
@@ -602,14 +793,29 @@ void timer_cb(lv_timer_t *timer) noexcept
 {
     try {
     if (!screensaver_timer_is_current(timer, s_timer)) return;
+    /* The lock-screen countdown is frozen while another program owns the
+     * screen; release shifts the timestamps by the takeover duration. */
+    if (s_handover.active) return;
     if (!s_model.foreground() || LVGL_RUN_FLAGE != 1 || s_exiting)
         return;
 
     const uint32_t now = lv_tick_get();
     if (s_model.active()) {
         /* The visible lock states fall back to the black screen when idle. */
-        if (s_lock.poll(now).sleep)
+        if (s_lock.poll(now).sleep) {
             sleep_lockscreen();
+            /* Do not evaluate the panel-sleep countdown with the `now` captured
+             * before sleep_lockscreen(): if the tick advanced inside it,
+             * now - s_black_since underflows and deep sleep would start
+             * immediately instead of after the configured black stage. */
+            return;
+        }
+        /* While the black state holds, count towards the deep panel sleep. */
+        if (!s_deep_asleep && s_black_since != 0) {
+            const int seconds = panel_sleep_seconds();
+            if (seconds > 0 && now - s_black_since >= static_cast<uint32_t>(seconds) * 1000u)
+                deep_sleep_enter();
+        }
         return;
     }
 
@@ -639,6 +845,8 @@ extern "C" void ui_screensaver_init(void)
     create_objects();
     s_model.set_foreground(true, lv_tick_get());
     s_timer = lv_timer_create(timer_cb, kIdleCheckMs, nullptr);
+    load_pin_config();
+    if (s_lock.pin_required()) enter_lockscreen_loaded();
     } catch (...) {
         if (s_timer) {
             lv_timer_delete(s_timer);
@@ -650,13 +858,18 @@ extern "C" void ui_screensaver_init(void)
 
 extern "C" void ui_screensaver_deinit(void)
 {
+    s_handover = ExternalHandoverSnapshot{};
+    cp0_keyboard_set_external_handover(false);
+    clear_handover_swallowed_keys();
     if (s_timer) {
         lv_timer_delete(s_timer);
         s_timer = nullptr;
     }
     cancel_exit_animation();
     (void)finish_system_sound_prepare();
+    deep_sleep_exit();
     release_screen_off_backlight();
+    s_black_since = 0;
     if (s_overlay)
         lv_obj_delete(s_overlay);
     if (s_hint)
@@ -664,6 +877,8 @@ extern "C" void ui_screensaver_deinit(void)
     s_overlay = nullptr;
     s_hint = nullptr;
     s_background_cache.reset();
+    s_lock.set_pin_record("");
+    s_lock.reset(0);
     s_model.reset(0);
     s_model.set_foreground(false, 0);
 }
@@ -674,6 +889,17 @@ extern "C" int ui_screensaver_filter_key(const struct key_item *item)
     if (!item)
         return 0;
 
+    /* Another program owns the screen: swallow every key so the freeze cannot
+     * leak a press/release into the lock flow or the page underneath. */
+    if (s_handover.active) {
+        const bool pressed = item->key_state != KBD_KEY_RELEASED;
+        note_handover_swallowed_key(item->key_code, item->builtin, pressed);
+        return 1;
+    }
+    if (item->key_state == KBD_KEY_RELEASED &&
+        consume_handover_swallowed_key(item->key_code, item->builtin))
+        return 1;
+
     const uint32_t now = lv_tick_get();
     const bool pressed = item->key_state == KBD_KEY_PRESSED;
     const bool released = item->key_state == KBD_KEY_RELEASED;
@@ -683,9 +909,13 @@ extern "C" int ui_screensaver_filter_key(const struct key_item *item)
         return 1;
 
     if (s_model.active()) {
+        /* Any key wakes the panel first (and reverses the deep-sleep stage);
+         * the lock flow then decides what the key means. */
+        deep_sleep_exit();
         /* The lock screen owns every key while it is up. */
         const LockscreenDecision decision =
-            s_lock.handle_key(item->key_code, pressed, released, now);
+            s_lock.handle_key(item->key_code, pressed, released, now,
+                              launcher_ui::text_input::key_text(item->key_code, item));
         if (decision.unlock) {
             play_lockscreen_sound("unlock.mp3");
             stop_screensaver(true, true);
@@ -729,5 +959,153 @@ extern "C" void ui_screensaver_set_foreground(int foreground)
     } catch (...) {
         stop_screensaver();
         s_model.set_foreground(false, 0);
+    }
+}
+
+extern "C" void ui_screensaver_external_handover_begin(void)
+{
+    try {
+    if (s_handover.active)
+        return;
+    cp0_keyboard_set_external_handover(true);
+    clear_handover_swallowed_keys();
+
+    /* A pending TAB long-press must not resume after the takeover: its release
+     * can be dropped while the runner is paused or swallowed by the key filter,
+     * so keeping the gesture would show a stale hint or lock the screen
+     * unexpectedly. Hide the toast while the model still owns it, then cancel. */
+    hide_hold_hint();
+    s_model.cancel_pending_hold();
+    cp0_esc_state_reset();
+
+    ExternalHandoverSnapshot snapshot;
+    snapshot.start_tick = lv_tick_get();
+    snapshot.lock_active = s_model.active();
+    snapshot.lock_state = s_lock.state();
+    snapshot.foreground = s_model.foreground();
+    snapshot.deep_asleep = s_deep_asleep;
+    snapshot.status_paused = cp0_status_pause_get() != 0;
+    snapshot.backlight_raw = launcher_media_controls::working_backlight_raw();
+    snapshot.screen_off_backlight_raw = s_screen_off_backlight_raw;
+    snapshot.black_since = s_black_since;
+    snapshot.active = true;
+    s_handover = snapshot;
+    if (s_timer) lv_timer_pause(s_timer);
+    } catch (...) {
+        SLOGW("[UI_LOCK] failed to snapshot launcher state for hand-over");
+        s_handover = ExternalHandoverSnapshot{};
+        cp0_keyboard_set_external_handover(false);
+    }
+}
+
+extern "C" void ui_screensaver_external_handover_end(void)
+{
+    if (!s_handover.active)
+        return;
+    try {
+    const ExternalHandoverSnapshot snapshot = s_handover;
+    s_handover = ExternalHandoverSnapshot{};
+
+    /* Takeover time must not count toward idle, hold, lock or black-panel
+     * countdowns: shift every stored timestamp by the hand-over duration. */
+    const uint32_t elapsed = lv_tick_get() - snapshot.start_tick;
+    s_model.shift_timestamps(elapsed);
+    s_lock.shift_timestamps(elapsed);
+    s_black_since = snapshot.black_since == 0 ? 0 : snapshot.black_since + elapsed;
+
+    int current_backlight = -1;
+    const bool current_backlight_known =
+        launcher_media_controls::try_capture_backlight_raw(&current_backlight);
+    const bool screen_off_suspended = snapshot.screen_off_backlight_raw >= 0;
+    /* The status pause and LED suspend always accompany the screen-off stage;
+     * keep them restored even if the backlight write had failed at entry. */
+    const bool status_suspended = snapshot.status_paused || screen_off_suspended;
+
+    if (snapshot.deep_asleep) {
+        /* deep_sleep_enter() early-returns when already asleep, so re-assert
+         * the hardware explicitly: the external program may have unblanked
+         * the panel, changed the governor or lit the backlight. */
+        try {
+            if (cp0_panel_fb_blank(1) != 0)
+                SLOGW("[POWER] panel blank failed while restoring the hand-over snapshot");
+            if (cp0_cpufreq_powersave_set(1) != 0)
+                SLOGW("[POWER] cpufreq powersave unavailable while restoring the hand-over snapshot");
+        } catch (...) {
+        }
+        const int deep_sleep_backlight = screen_off_suspended ? 0 : snapshot.backlight_raw;
+        if (deep_sleep_backlight >= 0 &&
+            (!current_backlight_known || current_backlight != deep_sleep_backlight))
+            launcher_media_controls::restore_backlight_raw(deep_sleep_backlight);
+        if (cp0_status_pause_get() == 0)
+            cp0_status_pause_set(1);
+        if (cp0_status_led_suspend() != 0)
+            SLOGW("[POWER] status LED suspend failed while restoring the hand-over snapshot");
+        s_deep_asleep = true;
+        cp0_lvgl_set_idle(true);
+        lv_timer_enable(false);
+    } else {
+        try {
+            bool cpufreq_ok = cp0_cpufreq_powersave_set(0) == 0;
+            if (cpufreq_ok && cp0_cpufreq_wake_reset() < 0) cpufreq_ok = false;
+            if (!cpufreq_ok)
+                SLOGW("[POWER] cpufreq powersave restore failed after hand-over");
+            if (cp0_panel_fb_blank(0) != 0)
+                SLOGW("[POWER] panel unblank failed after hand-over");
+        } catch (...) {
+            SLOGW("[POWER] power-state restore failed after hand-over");
+        }
+        if (screen_off_suspended) {
+            /* The lock screen was black (or its backlight was suspended): keep
+             * the panel dark and the status/LED staging cold. */
+            if (!current_backlight_known || current_backlight != 0)
+                launcher_media_controls::restore_backlight_raw(0);
+            if (cp0_status_pause_get() == 0)
+                cp0_status_pause_set(1);
+            if (cp0_status_led_suspend() != 0)
+                SLOGW("[POWER] status LED suspend failed after hand-over");
+        } else {
+            /* Restore the exact pre-takeover hardware state, including a dark
+             * raw value if the screen legitimately had no light. */
+            if (snapshot.backlight_raw >= 0 &&
+                (!current_backlight_known || current_backlight != snapshot.backlight_raw))
+                launcher_media_controls::restore_backlight_raw(snapshot.backlight_raw);
+            if (status_suspended) {
+                if (cp0_status_pause_get() == 0)
+                    cp0_status_pause_set(1);
+                if (cp0_status_led_suspend() != 0)
+                    SLOGW("[POWER] status LED suspend failed after hand-over");
+            } else {
+                if (cp0_status_pause_get() != 0)
+                    cp0_status_pause_set(0);
+                cp0_status_led_restore();
+            }
+        }
+        s_deep_asleep = false;
+        cp0_lvgl_set_idle(false);
+        lv_timer_enable(true);
+    }
+
+    /* Preserve the screen-off bookkeeping so the lock flow's later wake or
+     * unlock restores the same backlight value it would have without the
+     * takeover. */
+    s_screen_off_backlight_raw = snapshot.screen_off_backlight_raw;
+
+    /* The lock flow and foreground flag are never mutated during a take-over;
+     * a mismatch means some other path touched them and needs investigation. */
+    if (s_model.active() != snapshot.lock_active ||
+        s_lock.state() != snapshot.lock_state ||
+        s_model.foreground() != snapshot.foreground)
+        SLOGW("[UI_LOCK] lock-screen state changed during hand-over");
+
+    if (s_timer)
+        lv_timer_resume(s_timer);
+    update_timer_period();
+    cp0_keyboard_set_external_handover(false);
+    } catch (...) {
+        SLOGW("[UI_LOCK] failed to restore launcher state after hand-over");
+        s_handover = ExternalHandoverSnapshot{};
+        cp0_keyboard_set_external_handover(false);
+        if (s_timer)
+            lv_timer_resume(s_timer);
     }
 }

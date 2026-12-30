@@ -156,6 +156,7 @@ An app can say what it needs in its own `.desktop` file, and Ground0 then does t
 - From 0.2.19 an update check is no longer taken for an install. With an update checker installed that runs `apt-get -s upgrade` in the background (a simulation: it installs nothing and holds no lock), Ground0 saw "apt-get is running" and kept its hands off. On a busy Cardputer Zero that check ran for a quarter of an hour after each start, and for all that time an install that had been cut short was neither finished nor waited for: every update ended with "the Store has an unfinished transaction". Only a real install now counts (`dpkg`, or `apt` installing or removing something).
 - From 0.2.19 the screen says when an interrupted install is being finished. That happens by itself after a start and can take minutes (one app's install script was measured at nine), and until now nothing showed it, so the device looked idle and was switched off again in the middle. A notice names the app, and the foot of the home screen reads "Finishing install: <app> - don't switch off" until it is done. An update started in those minutes waits for it and says so, instead of failing; and when somebody else's install is running at the start, the repair waits for that to end instead of leaving things until the next start.
 - From 0.2.19 apps whose install takes minutes go last in a batch, with the time to expect in the status line ("~6 min"). Ground0 times each install on the device and goes by that (`~/.cache/ground0/install-times.json`); an install that had to be finished after an interruption counts as a slow one. The quick updates are then done whatever happens during the long one. A package that a failed install left half set up is finished at the end of the batch rather than at the next start.
+- 0.2.20 is built on the stock launcher's 0.6.112 code (it was the late November code before): its fixes to keyboard detection and recovery, the optional six-digit PIN on the lock screen, the reworked hand-over of the screen to apps and back, a terminal that starts the account's own shell, and Chinese app names are all in Ground0 now. It works with older `applaunch` packages too; the Settings pages for things a package brings itself need the matching one. The Enter key on the number pad of an external keyboard works on the home screen as well.
 - Commands Ground0 reads from (`systemctl`, `nmcli`) are run in English, so a system set to another language behaves the same.
 
 ## Build
@@ -173,7 +174,7 @@ scons -j8
 # package
 # with the MonsterMesh daemon (this branch): build it, then pass it as the fourth argument
 ../../ground0/monstermesh/build-mmd.sh mmd-build
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.3.0~pre3 . mmd-build/mmd
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.3.0~pre4 . mmd-build/mmd
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```

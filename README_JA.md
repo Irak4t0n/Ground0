@@ -109,8 +109,9 @@ launcher/
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-pip build-essential pkg-config libffi-dev libsdl2-dev libfreetype6-dev
+sudo apt install python3 python3-pip build-essential pkg-config libffi-dev libsdl2-dev libfreetype6-dev libglib2.0-dev
 sudo apt install libcurl4-openssl-dev
+# libglib2.0-dev は gio-2.0 を提供し、ext_components/cp0_lvgl の Bluetooth/rfkill テストに必要です
 
 pip3 install parse scons requests tqdm
 pip3 install setuptools-rust paramiko scp
@@ -335,8 +336,9 @@ Jun 08 15:58:19 pi systemd[664]: Started APPLaunch.service - APPLaunch Service.
 export LV_LINUX_FBDEV_DEVICE=/dev/fb0
 ./dist/M5CardputerZero-APPLaunch
 
-# Specify the keyboard input device
-export LV_LINUX_KEYBOARD_DEVICE=/dev/input/by-path/platform-3f804000.i2c-event
+# 内蔵キーボードは既定で I2C → SPI の順に存在するノードを自動選択します。必要な場合のみ
+# APPLAUNCH_LINUX_KEYBOARD_DEVICE または LV_LINUX_KEYBOARD_DEVICE で上書きしてください。
+# 外付け USB / Bluetooth キーボードは既定で無効で、Settings → Keyboard → External を有効にすると使えます。
 ./dist/M5CardputerZero-APPLaunch
 ```
 

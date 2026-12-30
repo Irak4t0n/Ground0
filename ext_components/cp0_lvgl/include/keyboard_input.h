@@ -8,6 +8,7 @@
 #define CP0_LVGL_KEYBOARD_INPUT_H
 
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/queue.h>
 #ifdef __cplusplus
@@ -45,6 +46,7 @@ struct key_item {
     char     flage;         // whether free is required
     uint32_t semantic_key;  // context-normalized KEY_* value
     cp0_keyboard_input_context_t input_context;
+    bool     builtin;
     STAILQ_ENTRY(key_item) entries;
 };
 
@@ -71,6 +73,19 @@ void cp0_keyboard_set_lvgl_keypad_intercept(int intercept);
 int cp0_keyboard_get_lvgl_keypad_intercept(void);
 void cp0_keyboard_set_input_context(cp0_keyboard_input_context_t context);
 cp0_keyboard_input_context_t cp0_keyboard_get_input_context(void);
+/* Suppress global ESC watchdog state updates while an external page takeover
+ * owns the screen; enabling it resets the pending ESC state. */
+void cp0_keyboard_set_external_handover(bool active);
+/* End the post-handover restore-window suppression after LVGL_RUN_FLAGE=1. */
+void cp0_keyboard_resume_from_handover(void);
+/* Consume a pending note that a Shift press/release was discarded while
+ * input was paused or cleared. */
+bool cp0_keyboard_take_discarded_shift(void);
+/* Drop queued window-layer keyboard/text/mouse events while the UI was paused
+ * and reset LVGL keyboard and pointer input state (device and SDL); the SDL
+ * backend also resets the SDL mouse driver's pressed state. Non-input window
+ * events stay queued. */
+void cp0_keyboard_discard_pending_events(void);
 const char *kbd_state_name(int state);
 void kbd_dump_keymap_table(void);
 #ifdef __cplusplus

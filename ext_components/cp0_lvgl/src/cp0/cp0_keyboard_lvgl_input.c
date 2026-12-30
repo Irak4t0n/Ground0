@@ -5,16 +5,31 @@
  */
 
 #include "cp0_keyboard_lvgl_input.h"
+#include "cp0_keyboard_lvgl_key_policy.h"
 #include "../cp0_keyboard_queue.h"
 #include "../cp0_keyboard_input_lifecycle.h"
 
 #include "input_keys.h"
 #include "keyboard_input.h"
 #include "lvgl/lvgl.h"
+#include "lvgl/src/indev/lv_indev_private.h"
 #include "../../../../SDK/components/utilities/include/sample_log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_HOME == LV_KEY_HOME, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_END == LV_KEY_END, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_BACKSPACE == LV_KEY_BACKSPACE, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_NEXT == LV_KEY_NEXT, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_ENTER == LV_KEY_ENTER, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_PREV == LV_KEY_PREV, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_UP == LV_KEY_UP, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_DOWN == LV_KEY_DOWN, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_RIGHT == LV_KEY_RIGHT, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_LEFT == LV_KEY_LEFT, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_ESC == LV_KEY_ESC, "LVGL key mismatch");
+_Static_assert(CP0_KEYBOARD_LVGL_KEY_DEL == LV_KEY_DEL, "LVGL key mismatch");
 
 #undef SLOGD
 #define SLOGD(...) do { } while (0)
@@ -66,25 +81,9 @@ int cp0_keyboard_get_lvgl_keypad_intercept(void)
     return lvgl_keypad_intercept;
 }
 
-static uint32_t lvgl_key_from_evdev(uint16_t code)
+static uint32_t lvgl_key_from_evdev(uint16_t code, bool builtin)
 {
-    switch (code) {
-    case KEY_UP: return LV_KEY_UP;
-    case KEY_DOWN: return LV_KEY_DOWN;
-    case KEY_RIGHT: return LV_KEY_RIGHT;
-    case KEY_LEFT: return LV_KEY_LEFT;
-    case KEY_ESC: return LV_KEY_ESC;
-    case KEY_DELETE: return LV_KEY_DEL;
-    case KEY_BACKSPACE: return LV_KEY_BACKSPACE;
-    case KEY_ENTER:
-    case KEY_KPENTER: return LV_KEY_ENTER;
-    case KEY_NEXT: return LV_KEY_NEXT;
-    case KEY_TAB: return KEY_TAB;
-    case KEY_PREVIOUS: return LV_KEY_PREV;
-    case KEY_HOME: return LV_KEY_HOME;
-    case KEY_END: return LV_KEY_END;
-    default: return code;
-    }
+    return cp0_keyboard_lvgl_key_from_evdev(code, builtin);
 }
 
 static void keypad_read(lv_indev_t *indev, lv_indev_data_t *data)
@@ -130,7 +129,7 @@ static void keypad_read(lv_indev_t *indev, lv_indev_data_t *data)
                 const uint32_t semantic_key = item->semantic_key
                                                   ? item->semantic_key
                                                   : item->key_code;
-                data->key = lvgl_key_from_evdev((uint16_t)semantic_key);
+                data->key = lvgl_key_from_evdev((uint16_t)semantic_key, item->builtin);
                 if (data->key)
                     data->state = (lv_indev_state_t)item->key_state;
             }
@@ -145,6 +144,48 @@ void cp0_keyboard_dispatch_pending(void)
     lv_indev_t *indev = keypad_lifecycle.handle;
     if (indev && cp0_keyboard_queue_has_data())
         lv_indev_read(indev);
+}
+
+void cp0_keyboard_reset_lvgl_input_state(void)
+{
+    lv_indev_t *indev = keypad_lifecycle.handle;
+    if (indev) {
+        lv_indev_reset(indev, NULL);
+        if (indev->group) {
+            lv_obj_t *focused = lv_group_get_focused(indev->group);
+            if (focused) lv_obj_send_event(focused, LV_EVENT_INDEV_RESET, indev);
+        }
+        indev->keypad.last_state = LV_INDEV_STATE_RELEASED;
+        indev->keypad.last_key = 0;
+        indev->state = LV_INDEV_STATE_RELEASED;
+        indev->pr_timestamp = 0;
+        indev->long_pr_sent = 0;
+        indev->wait_until_release = 0;
+    }
+    for (lv_indev_t *it = lv_indev_get_next(NULL); it != NULL;
+         it = lv_indev_get_next(it)) {
+        if (lv_indev_get_type(it) != LV_INDEV_TYPE_POINTER) continue;
+        lv_indev_reset(it, NULL);
+        if (it->scroll_throw_anim) {
+            lv_anim_delete(it, NULL);
+            it->scroll_throw_anim = NULL;
+        }
+        it->state = LV_INDEV_STATE_RELEASED;
+        it->prev_state = LV_INDEV_STATE_RELEASED;
+        it->pr_timestamp = 0;
+        it->longpr_rep_timestamp = 0;
+        it->long_pr_sent = 0;
+        it->wait_until_release = 0;
+        it->pointer.pressed = 0;
+        it->pointer.press_moved = 0;
+        it->pointer.act_obj = NULL;
+        it->pointer.scroll_obj = NULL;
+    }
+}
+
+void cp0_keyboard_discard_pending_events(void)
+{
+    cp0_keyboard_reset_lvgl_input_state();
 }
 
 void cp0_keyboard_create_lvgl_input_devices(void)

@@ -80,23 +80,24 @@ ls -l /dev/input/event*
 sudo evtest
 ```
 
-コード内のデフォルトキーボードデバイス:
+内蔵キーボード候補（存在する順に探索し、最初に存在するものを採用。I2C 優先・SPI フォールバック。起動時にノードが無い場合は 2 秒ごとに再試行し、libinput に拒否された候補は次の候補へフォールバック）:
 
-```text
-/dev/input/by-path/platform-3f804000.i2c-event
-```
+1. 旧ボード I2C: `/dev/input/by-path/platform-3f804000.i2c-event`
+2. CardputerQ SPI: `/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event`（`/dev/input/cardputer-zero-internal` と同一の event3 を指し、両者は等価）
 
-環境変数で上書きできます。
+上書きの優先順位: 環境変数 `APPLAUNCH_LINUX_KEYBOARD_DEVICE` > `LV_LINUX_KEYBOARD_DEVICE`（分割・探索せずそのまま使用、最優先）> `cpos.conf` の `input.keyboard_device`（カンマ区切り候補可、順に探索し拒否された候補はフォールバック）> 既定の候補。コンパイル既定の候補リストは改行（`\n`）区切り、`cpos.conf` 内の候補値はカンマ区切りです。1 つの `cpos.conf` に複数候補を書けば複数機種で共有できます（§1.8 と [cpos-config.md](../cpos-config.md) を参照）。
+
+環境変数で一時的に上書きする場合:
 
 ```bash
-APPLAUNCH_LINUX_KEYBOARD_DEVICE=/dev/input/eventX sudo /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
+sudo env APPLAUNCH_LINUX_KEYBOARD_DEVICE=/dev/input/event3 /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
 ```
 
 ### 1.7 設定ファイルを確認
 
 ```bash
-sudo ls -l /var/lib/applaunch
-sudo cat /var/lib/applaunch/settings
+ls -l ~/.config/cardputerzero
+cat ~/.config/cardputerzero/config.json
 ```
 
 よく使う設定キー:
@@ -105,10 +106,40 @@ sudo cat /var/lib/applaunch/settings
 - `brightness`: 輝度。
 - `volume`: 音量。
 - `dark_time`: 自動ロックまでの待機時間。既定値は `30` 秒。`0`/Never は自動ロックだけを無効にし、TAB 長押しは有効です。ロック画面は残り、画像が跳ね回るスクリーンセーバーだけが削除されました。
+- `lockscreen_pin`: 任意の 6 桁ロック画面 PIN。既定は無効/空で、salt 付き SHA-256 レコードとして保存されます。不正な設定は無効扱いです。忘れた場合は SSH/SD カードでキーを削除・空にして再起動します。
 - `cam_resolution`: カメラ解像度。
 - `startup_mode`: 起動モード。
 - `extport_usb`, `extport_5vout`: 拡張ポート設定。
 - `run_as_user`: 外部プロセスの権限を下げるときに使うユーザー。
+
+上記はユーザー設定です。ボードレベルのハードウェア上書き（キーボード、framebuffer、バックライト、ExtPort 5V）は別の読み取り専用ファイル `/usr/share/APPLaunch/etc/cpos.conf` で行います。§1.8 を参照してください。
+
+### 1.8 cpos.conf ハードウェア設定
+
+`/usr/share/APPLaunch/etc/cpos.conf` は任意のボードレベル ハードウェア上書き設定で、`/var/lib/applaunch/settings` とは別物です。既定ではインストールされません。優先順位は `環境変数 > cpos.conf の明示キー > コンパイル既定値` です（`input.*` と `framebuffer.device` の環境変数は、`cpos.conf` に同じキーが明示されていても常に最優先）。初回のハードウェアパラメータアクセス時に一度だけ遅延ロードされ、読み取り専用（書き戻しなし）で、変更は APPLaunch サービスの再起動後に反映されます。
+
+主な上書き項目:
+
+| 設定キー | 用途 | 既定値 |
+| --- | --- | --- |
+| `input.keyboard_device` | キーボード evdev ノード（カンマ区切り候補可） | 旧ボード I2C 優先 + CardputerQ SPI 候補（最初に存在するものを採用、どちらもなければ最初の候補） |
+| `input.keyboard_map` | TCA8418 keymap ファイル | `/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map` |
+| `framebuffer.device` | 明示的な framebuffer パス（カンマ区切り候補可） | 既定の自動検出: `/dev/fb_lcd` → `/proc/fb` の `st7789` エントリ → `/dev/fb0`（いずれもなければ `/dev/fb_lcd`） |
+| `backlight.devices` / `backlight.device` | バックライト sysfs 候補（カンマ区切り、`devices` 優先） | 旧 `backlight` ノードを先、新 SPI ノードを後（最初に存在するものを採用、片方しかない場合は順序に依存しない） |
+| `power.ext5v.*` / `power.grove5v.*` / `power.grove5v_iic.*` / `power.qwiic.*` | ExtPort 5V の `chip`/`line`/`active_low`/`led` | `/proc/cardputerzero_hw_id`（旧ボード）→ `m5io-hub-gpio`（CardputerQ 四系統）→ 旧 `gpiochip0` フォールバックの自動選択 |
+
+環境変数レイヤー: `input.keyboard_device` は `APPLAUNCH_LINUX_KEYBOARD_DEVICE` > `LV_LINUX_KEYBOARD_DEVICE`、`input.keyboard_map` は `LV_LINUX_KEYBOARD_MAP` > `APPLAUNCH_LINUX_KEYBOARD_MAP`、`framebuffer.device` は `LV_LINUX_FBDEV_DEVICE` > `APPLAUNCH_LINUX_FBDEV_DEVICE` に対応します。`backlight.*` と `power.*` に環境変数上書きはありません。**環境変数は常に最優先**で、サービスが設定する `Environment=LV_LINUX_FBDEV_DEVICE=...` なども `cpos.conf` の明示キーを上書きします。環境変数の値は分割・探索せずそのまま使用し、未設定の場合は `input.keyboard_device` と `framebuffer.device` の `cpos.conf` 値がカンマ区切り候補に対応します（最初に存在するものを探索）。どちらも未設定の場合はコンパイル既定候補を探索します（コンパイル既定リストは `\n` 区切り、`cpos.conf` 候補はカンマ区切り）。既定候補は旧ボードと CardputerQ をカバーするため、1 つの `cpos.conf` を複数機種で共有でき、不足/未知のキーはキー単位で既定値にフォールバックします。
+
+ExtPort 5V の既定マッピングは `/proc/cardputerzero_hw_id`（旧ボード）→ `/sys/bus/platform/drivers/m5io-hub-gpio`（CardputerQ: `m5io-hub-gpio`、四系統 `ext_5v_out`/`grove_5v_out_uart`/`grove_5v_out_iic`/`qwiic_out` を line 13/9/14/12 に割り当て、`active_low=0`、各 LED brightness パス付き）→ 旧 `gpiochip0` フォールバックの順で自動選択されます。電源スイッチピンは出力専用（例: `m5io-hub-gpio`）の場合があり、状態読み取りは as-is（`flags=0`、方向を変えない）で行います。`GpioGet` が失敗する、または Settings の ExtPort スイッチが反応しない場合は、`power.*.chip`/`line` の解決と as-is 読み取り実装を確認してください。LED ノードが存在すれば優先使用し、存在しなければ GPIO にフォールバックします。`ext_5v_out` をオフにすると HAT/CAP_EXT 5V と HAT_3V3 のレベル変換ドメインが失われるため、操作前に接続機器を確認してください。
+
+形式、全キー、旧ボード/CardputerQ の例、トラブルシューティングは [cpos-config.md](../cpos-config.md)（中国語）を参照してください。
+
+ファイル確認:
+
+```bash
+ls -l /usr/share/APPLaunch/etc/cpos.conf
+sudo cat /usr/share/APPLaunch/etc/cpos.conf
+```
 
 ## 2. ログキーワード早見表
 
@@ -162,22 +193,44 @@ journalctl --user -u APPLaunch.service -b --no-pager | grep -Ei 'segfault|assert
 | No `[BOOT] lv_init()` | プログラムが実行されていない、または非常に早期にクラッシュ | systemd、バイナリパス、動的ライブラリ、権限 |
 | Stops at `cp0_lvgl_init() starting` | 表示/入力/音声/ハードウェア初期化で停止 | framebuffer、evdev、音声デバイス、hardware HAL |
 | `ui_init done` appears but screen is black | first-frame flush 失敗、バックライト 0、アセットによりオブジェクト不可視 | framebuffer、バックライト、アセットパス |
-| Black after entering main loop | ページ描画問題、または外部アプリが表示をロック | ログ、ロックファイル、外部プロセス |
+| Black after entering main loop | ページ描画問題、外部プログラムがページ UI ロック（スクリーントークン）を保持、または C3 で保存されたロック/深睡状態 | ログの `[UI_LOCK] page UI lock held by another program (<path>, holder pid=<pid|unknown>), UI paused` / `[UI_LOCK] page UI lock released, UI resumed after <N> ms` / `external process owns the screen; launcher state preserved`、デバイスでは `python3 /usr/share/APPLaunch/bin/ui_lock.py path`（チェックアウトでは `python3 scripts/ui_lock.py path`）と `python3 /usr/share/APPLaunch/bin/ui_lock.py status`（またはそのランタイムパスに対する `lsof`/`fuser`）で保持者・外部プロセスを確認。観測済み busy は C2 で自動復帰するが、idle/深睡中に取られた隠れた保持者はキー入力または `cp0_lvgl_wake()` が必要 |
 
 ### 3.3 Framebuffer とバックライトを確認
 
+まず framebuffer とバックライトのデバイスノードを確認します。framebuffer の既定自動検出順は `/dev/fb_lcd` → `/proc/fb` の行に `st7789` を含む `/dev/fb<N>` → `/dev/fb0` です（いずれもなければ `/dev/fb_lcd`）。`cpos.conf` の `framebuffer.device` や環境変数が指定されている場合はそちらが優先され、探索は行われません。バックライトには既定で 2 つの候補 sysfs ディレクトリがあり、既定順は旧ノードが先、新 SPI が後で、存在する最初のものを採用します。
+
+1. `/sys/class/backlight/backlight`（旧来/汎用ノード、先）
+2. `/sys/class/backlight/4a80000.spi:spidev@0:backlight`（CardputerQ の新しい SPI パネル、後）
+
 ```bash
-ls -l /dev/fb0
+ls -l /dev/fb_lcd /dev/fb0
 id
-sudo cat /sys/class/backlight/backlight/brightness
-sudo cat /sys/class/backlight/backlight/max_brightness
+ls -l /sys/class/backlight/
+if [ -d /sys/class/backlight/backlight ]; then
+    BACKLIGHT=/sys/class/backlight/backlight
+else
+    BACKLIGHT=/sys/class/backlight/4a80000.spi:spidev@0:backlight
+fi
+sudo cat "$BACKLIGHT/brightness"
+sudo cat "$BACKLIGHT/max_brightness"
 ```
 
-輝度を上げてみます。
+輝度を上げてみます（同じ順序でバックライトノードを選択します）。
 
 ```bash
-echo 80 | sudo tee /sys/class/backlight/backlight/brightness
+if [ -d /sys/class/backlight/backlight ]; then
+    BACKLIGHT=/sys/class/backlight/backlight
+else
+    BACKLIGHT=/sys/class/backlight/4a80000.spi:spidev@0:backlight
+fi
+echo 80 | sudo tee "$BACKLIGHT/brightness"
 ```
+
+どちらのノードも存在しない場合、デバイス側の `cp0_backlight_read()` は -1、`cp0_backlight_max()` は 100、`cp0_backlight_write()` は -1 を返します。その場合はまずカーネルドライバがバックライト class device を作成しているかを確認してください。
+
+また、APPLaunch サービスは通常、非特権ユーザーで動作します。`sudo` では読み書きできるのに、サービス内からの輝度書き込みだけが失敗する場合（Settings ページが `backlight write failed`、起動ログが `failed to restore working backlight brightness` を記録）、`brightness` ノードの所有者と権限を確認してください。通常は `root:root 0644` なので、イメージ側の udev ルールで launcher ユーザーのグループに権限を付与する必要があります（イメージ既存の `/etc/udev/rules.d/10-leds.rules` と同様に、`SUBSYSTEM=="backlight"` で `chgrp`/`chmod` を実行するルールを追加。実際のグループ名は `id` で確認してください）。
+
+実際のバックライトノードや framebuffer が上記の既定候補と異なる場合は、`/usr/share/APPLaunch/etc/cpos.conf` の `backlight.devices`（カンマ区切り候補、最初に存在するものが有効）または `framebuffer.device` で上書きし、APPLaunch サービスを再起動してください。§1.8 と [cpos-config.md](../cpos-config.md) を参照してください。
 
 Settings ページが以前に非常に低い輝度を保存していた場合は確認します。
 
@@ -193,7 +246,7 @@ APPLaunch が非ターミナル外部アプリを起動すると、自身の LVG
 ps -eo pid,ppid,pgid,stat,cmd | grep -E 'APPLaunch|Calculator|AppStore|my_app' | grep -v grep
 ```
 
-まず外部アプリのプロセスグループを丁寧に終了するか、ESC を約 3 秒押し続けて `cp0_process_exec_blocking()` の SIGTERM を発火させます。
+まず外部アプリのプロセスグループを丁寧に終了するか、内蔵または外付け ESC を約 3 秒押し続けて `cp0_process_exec_blocking()` の SIGTERM を発火させます。
 
 ### 3.5 SDL2 で範囲を絞る
 
@@ -272,15 +325,18 @@ find /usr/share/APPLaunch/share/font -maxdepth 1 -type f | sort
 
 ### 5.2 デバイス evdev にイベントがあるか確認
 
+まず実際のキーボードノードを確認します（既定候補は旧ボード I2C `/dev/input/by-path/platform-3f804000.i2c-event` と CardputerQ SPI `/dev/input/by-path/platform-4a80000.spi-cs-0-platform-4a80000.spi:spidev@0:i2c-event` で、存在性により自動選択されます。CardputerQ の `/dev/input/cardputer-zero-internal` はこれと等価です）:
+
 ```bash
-ls -l /dev/input/by-path/platform-3f804000.i2c-event
-sudo evtest /dev/input/by-path/platform-3f804000.i2c-event
+ls -l /dev/input/by-path/ /dev/input/event*
+ls -l /dev/input/cardputer-zero-internal 2>/dev/null
+sudo evtest /dev/input/by-path/platform-3f804000.i2c-event   # 旧ボード既定。CardputerQ では SPI パスまたは cardputer-zero-internal に置き換え
 ```
 
-デフォルトパスが存在しない場合、一時的に上書きします。
+どちらの既定候補も存在しない場合（または候補が拒否された場合）は、`/usr/share/APPLaunch/etc/cpos.conf` の `input.keyboard_device` を設定するか（カンマ区切り候補可）、環境変数で一時的に上書きします（環境変数が最優先で、`cpos.conf` の明示キーを上書きします）。内蔵ノードが無くても、Settings → Keyboard → External で `external_keyboard` を有効にすれば（既定は無効）、外付け USB / Bluetooth キーボードは udev のホットプラグで動作します。
 
 ```bash
-APPLAUNCH_LINUX_KEYBOARD_DEVICE=/dev/input/eventX sudo /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
+sudo env APPLAUNCH_LINUX_KEYBOARD_DEVICE=/dev/input/event3 /usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
 ```
 
 ### 5.3 キーコードマッピング問題
@@ -295,6 +351,8 @@ APPLAUNCH_LINUX_KEYBOARD_DEVICE=/dev/input/eventX sudo /usr/share/APPLaunch/bin/
 | `ext_components/cp0_lvgl/src/cp0/cp0_lvgl_keyboard.c` | デバイス側キーボード入力実装 |
 | `ext_components/cp0_lvgl/src/sdl/sdl_lvgl_keyboard.c` | SDL2 キーボード入力実装 |
 
+キーマップの既定は `/usr/share/keymaps/tca8418_keypad_m5stack_keymap.map` で、`cpos.conf` の `input.keyboard_map` で上書きできます（§1.8 参照）。ファイルがない場合は組み込みテーブルが使われます。
+
 調査方法:
 
 - SDL2 でまず矢印キー、Enter、Esc が期待どおり動くか確認します。
@@ -304,7 +362,7 @@ APPLAUNCH_LINUX_KEYBOARD_DEVICE=/dev/input/eventX sudo /usr/share/APPLaunch/bin/
 
 ### 5.4 外部アプリの入力が動かない
 
-非ターミナル外部アプリ起動後、APPLaunch は `keyboard_pause()` で自身のキーボードスレッドを一時停止しますが、デバイスを EVIOCGRAB はしません。親子両方のプロセスが同じ evdev デバイスを読めます。外部アプリに入力がない場合:
+非ターミナル外部アプリ起動後、APPLaunch は `keyboard_pause()` で Launcher へのキー配信を停止します。キーボードスレッドはポーリングを続け、外付けキーボードが有効なときは抜き差しも処理します。デバイスを EVIOCGRAB はしません。親子両方のプロセスが同じ evdev デバイスを読めます。外部アプリに入力がない場合:
 
 - 外部アプリが同じ `/dev/input/event*` を読んでいるか確認します。
 - 実行時ユーザーにその入力デバイスを読む権限があるか確認します。外部アプリは既定で root から通常ユーザーへ下げられる場合があります。
@@ -321,10 +379,10 @@ APPLAUNCH_LINUX_KEYBOARD_DEVICE=/dev/input/eventX sudo /usr/share/APPLaunch/bin/
 
 1. Loading を表示します。
 2. `LVGL_RUN_FLAGE = 0` を設定します。
-3. LVGL 入力グループを解除します。
-4. `lv_timer_enable(false)` で LVGL タイマーを一時停止します。
-5. `cp0_process_exec_blocking(exec, keep_root)` を呼びます。ESC 状態は原子的な `cp0_esc_state_*` API で受け渡します。
-6. 子プロセス終了後、タイマーを再有効化し、ホーム入力グループをバインドし、`launch_page_->show_home_screen()` でホーム画面を復元し、Loading を非表示にします。
+3. `ui_screensaver_set_foreground(0)` でロック画面をクリア・一時停止し、LVGL 入力グループを解除します。
+4. `lv_timer_enable(false)` で LVGL タイマーを一時停止し、続けて `launcher_ui_lock::instance().yield_for_external_app()` でページ UI ロックを手放します（外部アプリはこのロックを使用しません。`ExecBlocking` 中は C2 待機スレッドを disarm）。
+5. `cp0_signal_process_api({"ExecBlocking", exec, keep_root})` を呼びます。ESC 状態は原子的な `cp0_esc_state_*` API で受け渡します。
+6. 子プロセス終了後、タイマーを再有効化し、ホーム入力グループをバインドし、`launch_page_->show_home_screen()` でホーム画面を復元し、Loading を非表示にします。続けて `reclaim_after_external_app()` でページ UI ロックを取り戻し、成功した場合のみ `lv_refr_now()` で再描画します。最後に `ui_screensaver_set_foreground(1)` で自動ロックの待機時間を再計測します。
 
 ### 6.2 まず子プロセスがまだ実行中か確認
 
@@ -335,7 +393,7 @@ ps -eo pid,ppid,pgid,stat,cmd | grep -E 'APPLaunch|my_app|sh -c' | grep -v grep
 子プロセスがまだ動いている場合:
 
 - アプリ自身に終了させます。
-- ESC を約 3 秒押し続けます。
+- 内蔵または外付け ESC を約 3 秒押し続けます。
 - ログに `[cp0] ESC held ... SIGTERM pgid ...` が含まれるか確認します。
 
 ### 6.3 ESC 長押しが効かない
@@ -371,6 +429,31 @@ App ... exited with code ...
 - 外部アプリが framebuffer 状態または terminal mode を変更した可能性があります。
 - APPLaunch はホーム切替後に `lv_obj_invalidate()` と `lv_refr_now()` で強制更新を試みています。それでも表示されない場合は framebuffer/backlight を確認します。
 - 外部アプリがロックやバックグラウンドプロセスを残し、表示を占有し続けていないか確認します。
+- ページ UI ロック経由の引き継ぎ（C3）はロック解除やデスクトップ復帰を行いません（引き継ぎ開始時にロック解除の終了アニメーションが進行中だった場合を除き、その場合は解放後に完了します）。ログに `[UI_LOCK] external process owns the screen; launcher state preserved` と `[UI_LOCK] screen returned to launcher; prior state restored` が出ます。ロック画面/深睡からの引き継ぎでは解放後に元のロック/深睡状態（パネル消灯を含む）へ戻るのが正常です。保留中の TAB 長押しは引き継ぎ開始時にキャンセルされます。明示的な `launch_Exec()` は代わりに `[UI_LOCK] page UI lock yielded for external app` を出します。
+- 保持者の解放後に画面が自動復帰しない場合は、runner が busy を観測したか（C2 待機スレッド）を確認します。idle/深睡中はゲートを確認しないため、隠れた保持者では待機スレッドが起動しません。キーを押すか `cp0_lvgl_wake()` を呼んでください。`[UI_LOCK] wake waiter cannot watch the page UI lock file` や `wake helper limit reached` はロックファイルの権限/置換を確認してください。
+- C4 P2: 起動サウンドの worker コールバック（APPLaunch コールバック）は `lv_async_call` を呼ばず、原子的な状態を `StartupSoundAsyncState` に書くだけで、LVGL スレッドの `startup_sound_timer_cb` が消費します。このコールバック自身は何も確保せず、ページアクセスや LVGL 呼び出しも行いません（音声サービスは従来どおり状態文字列を構築/コピーします；`tests/test_startup_sound_handoff_contract.py`）。SSH `navigate_home` の `lv_async_call` は LVGL スレッド専用です。深睡復帰が依然として LVGL 描画ディスパッチでハングする場合（LVGL 9.5 SW draw/dispatch 内部は未証明）、`gdb -p <pid> -batch -ex 'thread apply all bt'` で全スレッドスタックを採取し、`APPLaunch.service` を再起動して復旧してください。
+- C5 注意: トークンは `lv_timer_handler()` 呼び出し全体の間保持されるため、LVGL コールバック内のあらゆるブロッキングがトークンを保持し続けます。コールバックは短く保ってください。既知のブロッキング箇所（網羅的ではない）: `finish_system_sound_prepare()` はロック終了時に音声準備 future を待ってトークン保持中の LVGL スレッドを一時的にブロックし得ます。`cp0_sudo` の入れ子 `lv_timer_handler()` ループは runner ループ前/teardown 後に限定されます。`settings_page.cpp` の `execute_ethernet_operation` にある同期 Ethernet プロセス待ち（`cp0_signal_process_api` 経由の `CaptureArgv`）は LVGL スレッドで実行されます。トークン設計を「決してブロックしない」と解釈せず、マルチ runner や DRM 非同期 flush バックエンドは現行設計の対象外です。
+
+### 6.5 ロックファイル/保持者の診断（C6/C7/C8/C9）
+
+旧 `/tmp/M5CardputerZero-APPLaunch_fcntl.lock` を固定で使わず、ランタイムパスを解決して探査します:
+
+デバイスにインストールされたラッパーは `/usr/share/APPLaunch/bin/ui_lock.py`（0755、APPLaunch `.deb` のみ；チェックアウトでは `scripts/ui_lock.py`）です:
+
+```bash
+export XDG_RUNTIME_DIR=/run/user/1000
+python3 /usr/share/APPLaunch/bin/ui_lock.py path
+# デバイス既定: /run/user/1000/M5CardputerZero-APPLaunch_fcntl.lock
+python3 /usr/share/APPLaunch/bin/ui_lock.py status
+# exit 0: unlocked <path>
+# exit 1: locked <path> holder pid=<pid|unknown>
+# exit 2: 探査エラー（パス使用不可/権限/通常ファイルでない）
+lsof "$(python3 /usr/share/APPLaunch/bin/ui_lock.py path)"   # または fuser -v
+```
+
+チェックアウトでは `python3 scripts/ui_lock.py ...` に読み替えてください。`run` は親プロセスでトークンを保持し、SIGINT/SIGTERM/SIGHUP/SIGQUIT を子プロセスグループへ転送、最大 5 秒の猶予後に強制終了し、子が終了してからトークンを解放して子の終了ステータスまたは `128+signal` を返します。
+
+APPLaunch は毎フレーム一瞬トークンを持つため、`status` が `locked` かつ保持者 PID が APPLaunch 自身になることがありますが、これは launcher 自身で外部引き継ぎではありません。busy ログ/`status()` の保持者 PID は最初の busy 遷移時に記録され pause 中は固定です（idle 間隔なしの連鎖保持者は解放まで更新しません）。深睡/idle 中は unlocked である想定です（この経路を変更したときは実機で確認してください）。`status` の探査は一瞬ロックを取るため、ランチャーの毎フレーム探査と重なると pause/resume が 1 回起きてログが残ることがあります。短い間隔で連続実行しないでください。任意のファイル（POSIX レコードロックまたは `flock`）を調べる汎用診断には `CheckLock`（`cp0_lock_probe`、0 未ロック / >0 ロック済み（可能なら保持者 PID）/ -1 エラー）がありますが、UI ロック所有権のプリミティブではありません。C ラッパーは `holder_pid == NULL` を許可し、ネイティブ Windows SDL2 は -1、CMake エミュレーターの Win32/Web HAL stub のみ 0 を返します。`status` がエラーなら、ランタイムディレクトリ（`XDG_RUNTIME_DIR`、`/run/user/<uid>`）の存在・書き込み権限と、別ユーザー実行時に `--lock /run/user/<uid>/<name>` を渡したかを確認してください。
 
 ## 7. ビルド失敗のトラブルシューティング
 

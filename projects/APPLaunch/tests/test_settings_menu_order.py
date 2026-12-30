@@ -14,15 +14,18 @@ SETTINGS_ROLLER = (ROOT / "main/ui/settings/settings_menu_roller.hpp").read_text
 WIFI_PAGE = (ROOT / "main/ui/settings/settings_wifi_page.cpp").read_text()
 SYSTEM_PAGE = (ROOT / "main/ui/settings/settings_system_page.cpp").read_text()
 SETTINGS_ADAPTER = (ROOT / "main/ui/settings/settings_adapter.cpp").read_text()
+EXT_PORT = (ROOT / "main/ui/settings/settings_extport.cpp").read_text()
 BUILTIN_REGISTRY = (ROOT / "main/ui/builtin_app_registry.cpp").read_text()
 PREINSTALLED_MANIFEST = (ROOT / "APPLaunch/preinstalled-desktop-apps.tsv").read_text()
 
+# Root order for non-CardputerQ boards; CardputerQ omits Developer.
 EXPECTED_ROOT_ORDER = [
     "Screen",
     "Speaker",
     "Wi-Fi",
     "Ethernet",
     "Bluetooth",
+    "Keyboard",
     "ExtPort",
     "Battery",
     "Launcher",
@@ -38,6 +41,20 @@ def settings_tree_builder() -> str:
     end = SETTINGS_PAGE.index("void UISettingTreePage::back_home", start)
     body = SETTINGS_PAGE[start:end]
     return re.sub(r"//.*", "", body)
+
+
+def block_after(source: str, marker: str) -> str:
+    start = source.index(marker)
+    opening = source.index("{", start)
+    depth = 0
+    for index in range(opening, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[opening + 1 : index]
+    raise AssertionError(f"unterminated block after: {marker}")
 
 
 def test_root_menu_matches_product_order():
@@ -58,11 +75,30 @@ def test_screen_keeps_lock_timeout_options():
     screen_entries = re.findall(
         r'append_child\(\s*screen,\s*SettingEntry\{"([^"]+)"', builder
     )
-    assert screen_entries == ["Brightness", "DarkTime"]
+    assert screen_entries == ["Brightness", "DarkTime", "Lock PIN"]
+    assert (
+        'SettingEntry{"Lock PIN", settings_lock_pin_page_factory, PageType::FullCustom}'
+        in SETTINGS_PAGE
+    )
+    assert "lock_pin->icon_enabled = true;" in SETTINGS_PAGE
+    assert "lock_pin->Componens_api.append(settings_lock_pin_status_api);" in SETTINGS_PAGE
+    assert "lock_pin->status_read_policy = SettingStatusReadPolicy::Direct;" in SETTINGS_PAGE
     timeouts = re.findall(
         r'append_child\(\s*dark_time,\s*SettingEntry\{"([^"]+)"', builder
     )
-    assert timeouts == ["Never", "10S", "30S", "60S", "300S"]
+    assert timeouts == ["Never", "10S", "30S", "60S", "120S", "180S", "300S"]
+
+
+def test_dark_time_menu_matches_the_policy_presets():
+    builder = settings_tree_builder()
+    labels = re.findall(
+        r'append_child\(\s*dark_time,\s*SettingEntry\{"([^"]+)"', builder
+    )
+    policy = (ROOT / "main/ui/model/setup_value_policy.hpp").read_text()
+    presets = re.search(r"kDarkTimePresets\[\]\s*=\s*\{([^}]*)\}", policy)
+    assert presets is not None, "kDarkTimePresets[] not found in setup_value_policy.hpp"
+    seconds = [int(value) for value in presets.group(1).split(",")]
+    assert labels == ["Never" if value == 0 else f"{value}S" for value in seconds]
 
 
 def test_volume_opens_the_volume_editor_directly():
@@ -104,14 +140,53 @@ def test_ethernet_is_a_submenu_with_enable_and_existing_info_page():
     assert 'settings_fonts::mono(14)' in SYSTEM_PAGE
 
 
-def test_ext_port_order_and_hardware_mappings():
-    ext_port_entries = re.findall(
-        r'append_child\(\s*ext_port,\s*SettingEntry\{"([^"]+)"',
-        settings_tree_builder(),
+def test_ext_port_menu_is_board_specific():
+    builder = settings_tree_builder()
+    start = builder.index("NodeIter ext_port =")
+    end = builder.index("NodeIter info =", start)
+    block = builder[start:end]
+    assert "ext_port_entries(launcher_board_info::board_type())" in block
+    assert "std::bind(&ext_port_com, std::string(entry.port)" in block
+    assert 'SettingEntry{"Ext 5V"' not in block
+    assert 'SettingEntry{"Grove 5V"' not in block
+
+    for label, port in (
+        ("Ext 5V", "EXT5V"),
+        ("Grove 5V", "GROVE5V"),
+        ("Ext 5V", "ext_5v_out"),
+        ("Grove 5V UART", "grove_5v_out_uart"),
+        ("Grove 5V IIC", "grove_5v_out_iic"),
+        ("Qwiic Out", "qwiic_out"),
+    ):
+        assert f'{{"{label}", "{port}"}}' in EXT_PORT
+    assert "BoardType::CardputerQ" in EXT_PORT
+
+
+def test_developer_menu_is_hidden_on_cardputer_q():
+    builder = settings_tree_builder()
+    assert builder.count('SettingEntry{"Developer"') == 1
+    block = block_after(
+        builder,
+        "if (launcher_board_info::board_type() != launcher_board_info::BoardType::CardputerQ)",
     )
-    assert ext_port_entries == ["Ext 5V", "Grove 5V"]
-    assert 'SettingEntry{"Ext 5V", std::bind(&ext_port_com, "EXT5V"' in SETTINGS_PAGE
-    assert 'SettingEntry{"Grove 5V", std::bind(&ext_port_com, "GROVE5V"' in SETTINGS_PAGE
+    assert "NodeIter developer = mode_tree.append_child(root" in block
+    assert 'SettingEntry{"Developer"' in block
+    assert 'SettingEntry adb_entry{"ADB"' in block
+    assert 'SettingEntry{"ADB guide"' in block
+
+
+def test_keyboard_menu_exposes_external_keyboard_toggle():
+    builder = settings_tree_builder()
+    keyboard_entries = re.findall(
+        r'append_child\(\s*keyboard,\s*SettingEntry\{"([^"]+)"',
+        builder,
+    )
+    assert keyboard_entries == ["External"]
+    assert 'SettingEntry{"External", external_keyboard_api, true}' in SETTINGS_PAGE
+    assert (
+        "external_keyboard->status_read_policy = SettingStatusReadPolicy::Direct;"
+        in SETTINGS_PAGE
+    )
 
 
 def test_launcher_settings_use_builtin_and_release_preinstalled_apps():
@@ -134,11 +209,19 @@ def test_system_replaces_about_with_requested_entries():
         r'append_child\(\s*system,\s*SettingEntry\{"([^"]+)"',
         system,
     )
-    assert system_entries == ["Software", "Storage", "Licenses"]
+    assert system_entries == ["Software", "Board", "Storage", "Licenses"]
     assert "settings_update_page_factory" in system
+    assert "settings_board_page_factory" in system
     assert "settings_storage_page_factory" in system
     assert "settings_credit_page_factory" in system
+    assert system.index('SettingEntry{"Software"') < system.index(
+        'SettingEntry{"Board"'
+    ) < system.index('SettingEntry{"Storage"')
     assert "boot_actions::Action::Reboot" in system
+    assert "boot_actions::Action::Shutdown" in system
+    assert system.index("boot_actions::Action::Reboot") < system.index(
+        "boot_actions::Action::Shutdown"
+    )
     for removed in ('SettingEntry{"OS"', 'SettingEntry{"APPLaunch"',
                     'SettingEntry{"Help"', 'SettingEntry{"Boot"'):
         assert removed not in system
@@ -148,9 +231,12 @@ if __name__ == "__main__":
     test_root_menu_matches_product_order()
     test_screen_remains_the_initial_selection()
     test_screen_keeps_lock_timeout_options()
+    test_dark_time_menu_matches_the_policy_presets()
     test_volume_opens_the_volume_editor_directly()
     test_wifi_menu_uses_product_labels_without_changing_actions()
     test_ethernet_is_a_submenu_with_enable_and_existing_info_page()
-    test_ext_port_order_and_hardware_mappings()
+    test_ext_port_menu_is_board_specific()
+    test_developer_menu_is_hidden_on_cardputer_q()
+    test_keyboard_menu_exposes_external_keyboard_toggle()
     test_launcher_settings_use_builtin_and_release_preinstalled_apps()
     test_system_replaces_about_with_requested_entries()

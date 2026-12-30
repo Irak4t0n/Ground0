@@ -258,6 +258,7 @@ The script attempts to include these optional files:
 projects/APPLaunch/dist/bin/M5CardputerZero-AppStore
 projects/APPLaunch/dist/bin/appstore.py
 projects/APPLaunch/dist/bin/M5CardputerZero-Calculator
+scripts/ui_lock.py (falls back to the repository copy; APPLaunch package only)
 ```
 
 If present, they are copied to:
@@ -266,7 +267,7 @@ If present, they are copied to:
 /usr/share/APPLaunch/bin/
 ```
 
-Non-`.py` files are set to `0755`.
+Non-`.py` files are set to `0755`. `ui_lock.py` is installed only into the APPLaunch `.deb` as `/usr/share/APPLaunch/bin/ui_lock.py` with mode `0755`; when no `dist` copy exists, the packager takes `scripts/ui_lock.py` from the repository.
 
 ### 6.3 Resource Tree Copy
 
@@ -381,6 +382,18 @@ Purpose:
 - Deletes the cache directory.
 
 Note: uninstalling deletes `/var/cache/APPLaunch`; any runtime cache or app-store cache stored there is removed as well.
+
+### 7.4 CardputerQ Platform Detection, ADB, and Update Lock
+
+The shared `applaunch` package serves both CardputerZero and CardputerQ. Product differences are selected by the device-tree `compatible` property, never by accounts, UID, desktop state, or image-owned marker files such as `/etc/applaunch/platform` or `/etc/buildinfo`:
+
+- Detection reads the kernel device-tree property `/sys/firmware/devicetree/base/compatible`: split on NUL (newline/CR tolerated), skip empty entries, trim surrounding whitespace, and take the first non-empty string. `arduino,imola` → CardputerQ; `raspberrypi,0-compute-module` → CardputerZero; a missing, unreadable, empty, or unknown value defaults to CardputerZero. **APPLaunch reads the property once at startup (at the start of `launcher_ui::init()`)** and caches the full compatible list (newline-joined) in the in-process KV key `board.compatible` and the board type enum in `board_type` (int: 0=Unknown, 1=CardputerZero, 2=CardputerQ). Every later runtime platform decision (update lock, Bluetooth page-open auto-unblock / explicit toggle / startup restore, Board/ExtPort UI) reads only the cached `board_type` from `cp0_cpos_kv` and never re-reads sysfs or a marker file. The runtime API is `launcher_platform::inspect_product_platform()`, returning `platform`/`policy` (`ProductPlatformPolicy::{CardputerZero,CardputerQ}`) and `reason` (`platform-board-type`, `platform-board-type-unknown`, `platform-default`); `product_is_cardputerq()` is true only when the cached enum is CardputerQ; a missing or Unknown cache uses the CardputerZero policy. There is no marker validation, buildinfo fallback, or fail-closed state. For testing, the non-empty environment variable `APPLAUNCH_BOARD_COMPATIBLE` overrides the devicetree read: its value is parsed as the compatible content and written to `board.compatible`/`board_type` (newline-separated entries are supported; an empty value is treated as unset and falls back to the file). APPLaunch, LaunchWizard, and the packaging scripts all honor this override.
+- `postinst` skips `cardputer-adb migrate` on CardputerQ. It therefore does not install or enable `cardputer-adb-hotplug.service`, restart `adbd.service`, or touch `/adb_keys`; CardputerZero keeps the existing Pi ADB migration.
+- Screen-off power tmpfiles: CardputerQ prefers the image-managed `/etc/tmpfiles.d/applaunch-power.conf` (`gpiod` group). If that override is missing or unusable, it falls back to the packaged `/usr/lib/tmpfiles.d/applaunch-power.conf` and records the fallback on stderr. CardputerZero keeps using `/usr/lib/tmpfiles.d/applaunch-power.conf`.
+- **CardputerQ Phase 1 update lock (no OTA yet)**: Settings → System → Software on CardputerQ is read-only: it keeps the full-system-image upgrade notice and still lists the installed software (package, version and description), but explains that a full system image upgrade is required. Entering the page, pressing ENTER, or any internal call never checks for updates or starts `applaunch-updater.service` / `applaunch-apps-updater.service`. The packaged `applaunch-updater.service` no longer carries a marker condition (the device-tree path always exists and systemd conditions cannot express its content); the `applaunch-updater` script re-validates the same device-tree rule (or `APPLAUNCH_BOARD_COMPATIBLE`) before any download or package change and exits non-zero on CardputerQ. The Q image is responsible for masking the unit and `apt-mark hold applaunch`; the shared package does not disable `applaunch-apps-updater.service`, AppStore timers, `applaunch-apt-update.service`, or normal system APT updates. `X-APPLaunch-CardputerQ` capability checks and OTA rollback validation belong to Phase 2 and are not implemented here. CardputerZero keeps its existing update UI and updater behavior. Packaging scripts (`postinst`, updater) run as separate one-shot shell processes that cannot access the long-running process's `cp0_cpos_kv`, so each reads the device tree or `APPLAUNCH_BOARD_COMPATIBLE` once at its own entry and applies the same rule; with the environment override the source token is `platform-env`.
+- A missing or unknown device-tree value behaves as CardputerZero (for example the SDL/simulator has no device tree); CardputerQ update locks and ADB-migration skipping are not triggered.
+
+Related tests: `projects/APPLaunch/tests/test_launcher_platform.cpp`, `test_cardputerq_platform.py`, `test_update_lock_contract.py`, and `test_settings_system_update_model.cpp`.
 
 ## 8. systemd Service File
 
