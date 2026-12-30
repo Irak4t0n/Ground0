@@ -5,7 +5,7 @@ Maintainer: Irak4t0n <Irak4t0n@users.noreply.github.com>
 Section: misc
 Priority: optional
 Pre-Depends: dpkg (>= 1.19)
-Depends: applaunch, python3, curl, sudo, systemd
+Depends: applaunch, python3, curl, sudo, systemd, procps
 Recommends: cz-desk-mode, network-manager, iputils-ping, util-linux, fonts-dejavu-core, mpv, python3-meshtastic, python3-paho-mqtt, python3-cryptography
 Suggests: 1999online
 Homepage: https://github.com/Irak4t0n/Ground0
