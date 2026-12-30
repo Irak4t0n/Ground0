@@ -1583,6 +1583,8 @@ void Ground0Home::launch_update(const std::string *password)
     }
     argv.push_back(nullptr);
     unlink(cache_path("update.log").c_str());
+    unlink(cache_path("update.pid").c_str());
+    update_gone_ticks_ = 0;
     if (password) {
         std::string line = *password + "\n";
         ground0::run_background_input(argv.data(), line);
@@ -1596,6 +1598,21 @@ void Ground0Home::launch_update(const std::string *password)
     repair_toast_ = false;          // the update's own lines take the notice's place
     launcher_toast().show_persistent("Updating...");
     if (!update_timer_) update_timer_ = lv_timer_create(on_update_timer, 800, this);
+}
+
+// True when the updater has said which process it is (update.pid) and there is no
+// such process any more. No file, or one that says nothing: not known, so false.
+static bool updater_gone(const std::string &pid_file)
+{
+    std::ifstream in(pid_file);
+    long pid = 0;
+    if (!(in >> pid) || pid <= 1) return false;
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string text;
+    if (!std::getline(stat, text)) return true;
+    const std::size_t close = text.rfind(')');          // the name may hold anything, also ")"
+    if (close == std::string::npos || close + 2 >= text.size()) return false;
+    return text[close + 2] == 'Z' || text[close + 2] == 'X';
 }
 
 void Ground0Home::finish_update(const std::string &message)
@@ -1623,6 +1640,8 @@ void Ground0Home::on_update_timer(lv_timer_t *timer) noexcept
             self->update_last_ = last;
             self->update_ticks_ = 0;
         }
+        const bool gone = updater_gone(cache_path("update.pid"));
+        if (!gone) self->update_gone_ticks_ = 0;
         if (last.rfind("ASK password", 0) == 0) {
             // sudo wants a password on this account. Stop waiting and ask for it;
             // Enter there starts the same update again with it.
@@ -1635,6 +1654,11 @@ void Ground0Home::on_update_timer(lv_timer_t *timer) noexcept
             self->finish_update("Updated: " + rest(10));
         } else if (last.rfind("RESULT failed", 0) == 0) {
             self->finish_update("Update failed: " + rest(14));
+        } else if (gone && ++self->update_gone_ticks_ > 150 && self->update_ticks_ > 150) {
+            // The updater said which process it is, and for two minutes there has
+            // been no such process and no new line: it was stopped (out of memory,
+            // a kill). Waiting out the twenty minutes would only block the list.
+            self->finish_update("Update stopped before it finished");
         } else if (++self->update_ticks_ > 1500) {   // 20 minutes without a new line
             self->finish_update("Update did not finish");
         } else if (last.empty() && self->update_ticks_ > 75) {   // a minute and the updater has written nothing

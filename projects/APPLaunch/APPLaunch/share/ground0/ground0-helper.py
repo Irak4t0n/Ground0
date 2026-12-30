@@ -69,6 +69,7 @@ INDEX = os.path.join(CACHE, "index.tsv")
 REGISTRY_CACHE = os.path.join(CACHE, "registry.json")
 LOG = os.path.join(CACHE, "update.log")
 LOCK = os.path.join(CACHE, "update.lock")
+PID = os.path.join(CACHE, "update.pid")      # which process the update is: the home screen checks that it lives
 CATALOG_LOCK = os.path.join(CACHE, "catalog.lock")   # held while the Store refreshes its catalog
 VERSION = re.compile(r"(\d+:)?\d[A-Za-z0-9.+~-]*")       # what dpkg takes as a version
 HEAL_LOG = os.path.join(CACHE, "heal.log")
@@ -655,8 +656,11 @@ def build_index():
 def log(message):
     """One message, one line: the home screen reads this file a line at a time and
     acts on how a line begins (see plain())."""
-    with open(LOG, "a") as out:
-        out.write(plain(message, 400) + "\n")
+    try:
+        with open(LOG, "a") as out:
+            out.write(plain(message, 400) + "\n")
+    except OSError:     # a full or read-only card: the update's own work decides how it ends
+        pass
 
 
 SECRET_WAIT = 30          # seconds the two ends of a hand-over wait for each other
@@ -1208,6 +1212,15 @@ def update_lock():
     return handle
 
 
+def note_pid():
+    """Say which process the update is. The home screen looks whether it still
+    lives, so an update that was stopped (out of memory, a kill) is not waited
+    for until the twenty minutes of silence are over."""
+    with open(PID + ".part", "w") as out:
+        out.write("%d\n" % os.getpid())
+    os.replace(PID + ".part", PID)
+
+
 def apply_updates(uuids, password=None):
     """Update those apps. `password` is the user's, for an account where sudo asks."""
     if password is None:
@@ -1229,8 +1242,15 @@ def run_updates(uuids, password=None, authenticated=lambda: None):
     if lock is None:
         log("STATUS an update is already running")
         return 0
-    with open(LOG, "w") as out:
-        out.write("STATUS getting ready\n")    # at once: the screen waits for a first line
+    try:
+        note_pid()
+        with open(LOG, "w") as out:
+            out.write("STATUS getting ready\n")    # at once: the screen waits for a first line
+    except OSError as error:
+        # Nothing can be reported through a log that cannot be written; an update
+        # would not get far on such a card either.
+        print("update not started: %s" % error, file=sys.stderr)
+        return 5
     if not os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
         log("RESULT failed 0Hero is not installed")
         return 4
@@ -1357,13 +1377,23 @@ def main(argv):
         if os.environ.get("GROUND0_DETACHED") == "1":
             password = receive_secret()
         else:
-            lock = update_lock()
+            try:
+                lock = update_lock()
+            except OSError as error:        # the card cannot be written: say so and stop
+                print("update not started: %s" % error, file=sys.stderr)
+                return 5
             if lock is None:                # an update is already running: follow that one
                 log("STATUS an update is already running")
                 return 0
-            with open(LOG, "w") as out:     # written before the hand-over, which can take a
-                out.write("STATUS starting\n")    # while on a busy device
-            lock.close()
+            try:
+                note_pid()
+                with open(LOG, "w") as out:     # written before the hand-over, which can take a
+                    out.write("STATUS starting\n")    # while on a busy device
+            except OSError as error:
+                print("update not started: %s" % error, file=sys.stderr)
+                return 5
+            finally:
+                lock.close()
             if password is None and not can_sudo():
                 if not os.path.isfile(os.path.join(ZEROHERO_DIR, "zerohero_core.py")):
                     log("RESULT failed 0Hero is not installed")     # no password would help
@@ -1372,9 +1402,13 @@ def main(argv):
                 return 0
         if len(argv) < 2:
             return 64
-        if hand_over(argv, password):
-            return 0
-        return apply_updates(set(argv[1:]), password)
+        try:
+            if hand_over(argv, password):
+                return 0
+            return apply_updates(set(argv[1:]), password)
+        except Exception as error:      # whatever it was, the screen is told and stops waiting
+            log("RESULT failed %s" % str(error)[:120])
+            return 2
     if len(argv) >= 1 and argv[0] == "heal":
         if os.environ.get("GROUND0_DETACHED") != "1" and nothing_to_heal():
             return 0            # the usual case: nothing more is started
