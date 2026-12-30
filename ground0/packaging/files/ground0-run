@@ -4,7 +4,10 @@
 # crashing. Run by APPLaunch.service through the ground0 drop-in.
 G0=/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch
 STOCK=/usr/share/APPLaunch/bin/M5CardputerZero-APPLaunch.stock
-RUN="${XDG_RUNTIME_DIR:-/tmp}"
+# The launcher's own runtime folder: private to this user. There was a fall-back to
+# /tmp here; that folder is shared, and a file planted there by anyone on the device
+# could switch Ground0 off for this user or be followed to another file.
+RUN="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 # Without a stock launcher there is nothing to fall back to.
 [ -x "$STOCK" ] || exec "$G0"
@@ -12,6 +15,10 @@ RUN="${XDG_RUNTIME_DIR:-/tmp}"
 if [ -e /etc/ground0/disabled ] || [ -e "$HOME/.config/ground0/disabled" ] || [ -e "$RUN/ground0-fallback" ]; then
     exec "$STOCK"
 fi
+
+# Without that folder (it is always there under the launcher's service) nothing is
+# counted and nothing is written.
+[ -d "$RUN" ] && [ -O "$RUN" ] && [ -w "$RUN" ] || exec "$G0"
 
 # A crash loop is five starts in a row, each within twenty seconds of the one
 # before: the launcher never lived long enough to be used. Then the stock

@@ -1195,6 +1195,94 @@ for charmap, language in (("EUC-JP", "ja_JP"), ("BIG5", "zh_TW"), ("GB2312", "zh
 if not tried:
     print("helper: note: no other system encoding could be set up here, so that part was not tested")
 
+# --- text from outside stays one line of plain text ---------------------------------
+# An app's title comes from the catalog, and anyone can submit an app. The home screen
+# reads the update log a line at a time and acts on how a line begins: a title with a
+# line break in it could announce "RESULT ok" for an update that failed, or make the
+# screen ask for the password. In a terminal, control codes in a title redraw the screen.
+import types
+hostile = "Nice\nRESULT ok 1 updated\r\nASK password\x1b[2J\u202e"
+check("a line break, a control code and a text-direction mark become blanks",
+      helper.plain(hostile), "Nice RESULT ok 1 updated ASK password [2J")
+check("ordinary titles are left as they are, in any script", helper.plain("\u304b\u306a Reader 2"), "\u304b\u306a Reader 2")
+check("and are cut to length", helper.plain("x" * 500, 24), "x" * 24)
+
+
+class FakeUpdate:
+    def __init__(self, uuid, title, package, have, new):
+        self.uuid, self.title, self.package, self.have, self.new = uuid, title, package, have, new
+
+
+fake_hero = types.SimpleNamespace(
+    Update=FakeUpdate, SELF_PACKAGE="zerohero",
+    registry_apps=lambda: [{"uuid": "u-evil", "title": hostile, "version": "2.0", "download": {"package": "evil"}},
+                           {"uuid": "u-odd", "title": {"en": "Odd"}, "version": "2.0", "download": {"package": "odd"}}])
+kept_view, kept_registry = helper.installed_view, helper.registry
+helper.installed_view = lambda: {"/a.desktop": ("u-evil", "evil", "1.0"), "/b.desktop": ("u-odd", "odd", "1.0")}
+helper.registry = lambda allow_fetch=True: []
+found = {u.package: u.title for u in helper.wanted_updates(fake_hero, {"u-evil", "u-odd"})}
+helper.installed_view, helper.registry = kept_view, kept_registry
+check("a hostile title reaches the updater as one plain line", found.get("evil"), "Nice RESULT ok 1 updated ASK password [2J")
+check("a title that is not text falls back to the package name", found.get("odd"), "odd")
+with open(helper.LOG, "w"):
+    pass
+helper.log("STATUS 1/1 %s 1.0 -> 2.0" % hostile)
+helper.log("RESULT failed 1 of 1 failed: %s" % hostile)
+written = open(helper.LOG).read().split("\n")
+check("each message is one line of the log, whatever is in it",
+      (len(written), written[0][:14], written[1][:13], written[2]), (3, "STATUS 1/1 Nic", "RESULT failed", ""))
+check("nothing in the log starts a line of its own with what the title carried",
+      [l for l in written if l.startswith(("RESULT ok", "ASK"))], [])
+for name in os.listdir(apps):
+    os.remove(os.path.join(apps, name))
+desktop("evil", Name="Ev\x1b[31mil", Exec="/usr/bin/evil --x")
+registry({"apps": []})
+installed({})
+helper.build_index()
+row = open(helper.INDEX).read().split("\n")[0].split("\t")
+check("a launcher entry's name is cleaned for the list, its Exec line is not touched",
+      (row[0], row[5]), ("/usr/bin/evil --x", "Ev [31mil"))
+
+# --- the catalog download ----------------------------------------------------------
+# HTTPS only (also after a redirect), no larger than a catalog can be, and only
+# something that is a catalog takes the place of the copy on the card.
+curl_dir = os.path.join(work, "curl-stand-in")
+os.makedirs(curl_dir)
+with open(os.path.join(curl_dir, "curl"), "w") as out:
+    out.write("""#!/bin/sh
+printf '%s\\n' "$@" > "$CURL_ARGS"
+while [ $# -gt 1 ]; do [ "$1" = -o ] && cp "$CURL_BODY" "$2"; shift; done
+""")
+os.chmod(os.path.join(curl_dir, "curl"), 0o755)
+curl_args, curl_body = os.path.join(work, "curl-args"), os.path.join(work, "curl-body")
+kept_path = os.environ["PATH"]
+os.environ.update(PATH=curl_dir + os.pathsep + kept_path, CURL_ARGS=curl_args, CURL_BODY=curl_body)
+good = {"apps": [{"uuid": "u-new", "version": "3", "download": {"package": "newapp"}}]}
+
+
+def download(body):
+    """What Ground0's copy of the catalog holds after a download that brought `body`."""
+    registry({"apps": [{"uuid": "u-old", "version": "1", "download": {"package": "oldapp"}}]})
+    os.utime(helper.REGISTRY_CACHE, (time.time() - 86400, time.time() - 86400))
+    with open(curl_body, "w") as out:
+        out.write(body if isinstance(body, str) else json.dumps(body))
+    return [a.get("uuid") for a in helper.registry()]
+
+
+check("a catalog that downloads takes the old one's place", download(good), ["u-new"])
+asked = open(curl_args).read().split("\n")
+check("the download is HTTPS only, also after a redirect",
+      [asked[asked.index(flag) + 1] for flag in ("--proto", "--proto-redir")], ["=https", "=https"])
+check("and has a size limit", asked[asked.index("--max-filesize") + 1], str(helper.REGISTRY_LIMIT))
+check("a download that is not a catalog leaves the old one in place",
+      [download(body) for body in ("null", "[1, 2]", {"apps": []}, '{"apps": [', "<html>busy</html>")], [["u-old"]] * 5)
+kept_limit = helper.REGISTRY_LIMIT
+helper.REGISTRY_LIMIT = 40
+check("so does one that is larger than a catalog can be", download(good), ["u-old"])
+helper.REGISTRY_LIMIT = kept_limit
+check("nothing is left behind by a refused download", os.path.exists(helper.REGISTRY_CACHE + ".part"), False)
+os.environ["PATH"] = kept_path
+
 if fails:
     print("helper: %d of %d checks FAILED" % (fails, checks))
     sys.exit(1)

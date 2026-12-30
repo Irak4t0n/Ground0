@@ -343,7 +343,7 @@ void draw_art(lv_obj_t *body, int width, int height)
 std::string cache_path(const char *file)
 {
     const char *home = std::getenv("HOME");
-    return std::string(home ? home : "/tmp") + "/.cache/ground0/" + file;
+    return std::string(home && home[0] == '/' ? home : "/nonexistent") + "/.cache/ground0/" + file;
 }
 
 std::string helper_path()
@@ -361,7 +361,7 @@ std::string helper_path()
 std::string store_record_path()
 {
     const char *home = std::getenv("HOME");
-    return std::string(home ? home : "/tmp") + "/.local/share/cardputerzero-appstore/installed.json";
+    return std::string(home && home[0] == '/' ? home : "/nonexistent") + "/.local/share/cardputerzero-appstore/installed.json";
 }
 
 long file_stamp(const std::string &path)

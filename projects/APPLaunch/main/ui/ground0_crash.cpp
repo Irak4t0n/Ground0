@@ -93,7 +93,9 @@ void put_file(int fd, const char *path)
 
 void on_fault(int sig, siginfo_t *info, void *context)
 {
-    const int fd = open(g_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    // The user's own file: never through a link, and not for others to read (it
+    // holds addresses out of this process).
+    const int fd = open(g_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd >= 0) {
         put(fd, "--- Ground0 build ");
         put(fd, g_build);

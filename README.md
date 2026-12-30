@@ -157,6 +157,7 @@ An app can say what it needs in its own `.desktop` file, and Ground0 then does t
 - From 0.2.19 the screen says when an interrupted install is being finished. That happens by itself after a start and can take minutes (one app's install script was measured at nine), and until now nothing showed it, so the device looked idle and was switched off again in the middle. A notice names the app, and the foot of the home screen reads "Finishing install: <app> - don't switch off" until it is done. An update started in those minutes waits for it and says so, instead of failing; and when somebody else's install is running at the start, the repair waits for that to end instead of leaving things until the next start.
 - From 0.2.19 apps whose install takes minutes go last in a batch, with the time to expect in the status line ("~6 min"). Ground0 times each install on the device and goes by that (`~/.cache/ground0/install-times.json`); an install that had to be finished after an interruption counts as a slow one. The quick updates are then done whatever happens during the long one. A package that a failed install left half set up is finished at the end of the batch rather than at the next start.
 - 0.2.20 is built on the stock launcher's 0.6.112 code (it was the late November code before): its fixes to keyboard detection and recovery, the optional six-digit PIN on the lock screen, the reworked hand-over of the screen to apps and back, a terminal that starts the account's own shell, and Chinese app names are all in Ground0 now. It works with older `applaunch` packages too; the Settings pages for things a package brings itself need the matching one. The Enter key on the number pad of an external keyboard works on the home screen as well.
+- 0.2.21 is a round of security fixes. An app's title is its author's text and reaches Ground0 through the catalog. The update log, which the home screen reads a line at a time, took a title as it came: one with a line break in it could write a line of its own there, and so report "updated" for an update that had failed, or make the screen ask for the password. Titles and messages are now one line of printable characters everywhere they are shown or logged. The catalog download is HTTPS only (also after a redirect), limited to 16 MB, and only something that is a catalog replaces the copy on the card. The start wrapper no longer falls back to `/tmp` for its crash-loop count when there is no runtime folder: `/tmp` is shared, and a file planted there could switch Ground0 off or be followed to another file. With no home folder set, settings are not kept in `/tmp` either. The crash log is created readable by its owner only, and never through a link.
 - Commands Ground0 reads from (`systemctl`, `nmcli`) are run in English, so a system set to another language behaves the same.
 
 ## Build
@@ -172,7 +173,7 @@ scons -j8
 export CardputerZero=y CONFIG_REPO_AUTOMATION=y
 scons -j8
 # package
-../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.20
+../../ground0/packaging/build-deb.sh dist/M5CardputerZero-APPLaunch 0.2.21
 # Ground0's own tests (a C++17 compiler; no root, no Cardputer, no Wi-Fi adapter)
 sh ../../ground0/tests/run.sh
 ```
