@@ -659,6 +659,12 @@ check("a catalog as the public registry has it", len(helper.catalog_apps({"apps"
 check("as the Store keeps it", len(helper.catalog_apps({"full": {"apps": catalog("1")}, "index": {"apps": []}})), 1)
 check("as a bare list", len(helper.catalog_apps(catalog("1") + ["junk", 5])), 1)
 check("and anything else is no catalog", [helper.catalog_apps(x) for x in (None, 5, "text", {}, {"apps": "x"}, {"full": 3})], [[]] * 6)
+sample = {"full": {"apps": [{"uuid": "u1", "title": "\u8d77\u5366 \U0001f600", "version": "1.2", "categories": ["\u5de5\u5177"],
+                             "description": "x" * 500, "i18n": {"ja": {"title": "t"}}, "download": {"package": "p1", "url": "u"}}]}}
+for label, raw in (("as UTF-8", json.dumps(sample, ensure_ascii=False).encode("utf-8")), ("with \\u escapes", json.dumps(sample).encode("ascii"))):
+    check("a catalog read in little memory, written %s, reads the same" % label, helper.catalog_apps(helper.parse_catalog(raw)),
+          [{"uuid": "u1", "title": "\u8d77\u5366 \U0001f600", "version": "1.2", "categories": ["\u5de5\u5177"], "download": {"package": "p1"}}])
+check("text that is not UTF-8 is kept as it came", helper.parse_catalog(b'[{"uuid": "u", "title": "caf\xe9"}]')[0]["title"], "caf\xe9")
 
 alpha = desktop("alpha", Name="Alpha", Exec="/usr/bin/alpha")
 os.remove(os.path.join(apps, "beta.desktop"))

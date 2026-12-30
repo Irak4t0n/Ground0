@@ -371,16 +371,40 @@ def catalog_apps(data):
 SLIM = ("uuid", "version", "categories", "title")
 
 
-def slim(apps):
-    """The same catalog entries with only the fields Ground0 uses."""
-    out = []
-    for a in apps:
-        entry = {key: a[key] for key in SLIM if key in a}
-        download = a.get("download")
-        if isinstance(download, dict) and "package" in download:
-            entry["download"] = {"package": download["package"]}
-        out.append(entry)
-    return out
+def as_text(value):
+    """A string that parse_catalog read byte for byte, as the UTF-8 text it is."""
+    if isinstance(value, str):
+        try:
+            return value.encode("latin-1").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            return value            # written with \u escapes, or not UTF-8: as it came
+    if isinstance(value, list):
+        return [as_text(v) for v in value]
+    return value
+
+
+def app_only(record):
+    """An app's catalog record with only the fields Ground0 uses."""
+    if "uuid" not in record:
+        return record
+    entry = {key: as_text(record[key]) for key in SLIM if key in record}
+    download = record.get("download")
+    if isinstance(download, dict) and "package" in download:
+        entry["download"] = {"package": as_text(download["package"])}
+    return entry
+
+
+def parse_catalog(raw):
+    """A catalog file's content (bytes) as Python data, each app cut down to the
+    fields used, in little memory.
+
+    A catalog is megabytes of descriptions in several languages. Read the usual way
+    it cost 30 MB and more on a device with 400: Python keeps text that has one
+    emoji in it at four bytes a character, and every description became an object.
+    So the bytes are looked at one byte a character (JSON's own punctuation is ASCII
+    either way), an app's other fields are dropped as soon as they are read, and the
+    few strings kept are turned back into text."""
+    return json.loads(bytes(raw).decode("latin-1"), object_hook=app_only)
 
 
 def read_catalog(path):
@@ -391,8 +415,8 @@ def read_catalog(path):
     apps = kept(name, stamp)
     if isinstance(apps, list) and all(isinstance(a, dict) for a in apps):
         return apps
-    with open(path, encoding="utf-8", errors="replace") as source:
-        apps = slim(catalog_apps(json.load(source)))
+    with open(path, "rb") as source:
+        apps = catalog_apps(parse_catalog(source.read()))
     if stamp is not None and stamp == stamp_of(path):
         keep(name, stamp, apps)
     return apps
